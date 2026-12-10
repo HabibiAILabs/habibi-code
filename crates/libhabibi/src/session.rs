@@ -61,6 +61,11 @@ fn message_context_bytes(message: &Message) -> Result<usize> {
 /// Dropping the reply denies the tool. No tool is automatically approved, including reads.
 pub enum Event {
     RunStarted,
+    /// Safe host-generated MCP state, never remote notification payloads.
+    McpStatus {
+        server: String,
+        status: String,
+    },
     /// A transient provider failure will be retried before streaming begins.
     ProviderRetry {
         retry: usize,
@@ -247,6 +252,8 @@ pub struct Session {
     skills: BTreeMap<String, skills::Skill>,
     loaded_skills: BTreeMap<String, String>,
     tool_history: Vec<Message>,
+    mcp: Option<crate::mcp::live::Manager>,
+    mcp_status: BTreeMap<String, String>,
 }
 
 impl Drop for Session {
@@ -296,6 +303,8 @@ impl Session {
             skills,
             loaded_skills: BTreeMap::new(),
             tool_history: Vec::new(),
+            mcp: None,
+            mcp_status: BTreeMap::new(),
         })
     }
 
@@ -561,7 +570,7 @@ impl Session {
         self.config.auto_compact_percent = auto_compact_percent;
         self.config.preferences = preferences;
         if !self.config.preferences.mcp_enabled {
-            self.tools.remove_mcp();
+            self.disconnect_mcp();
         }
         self.config.model = model;
         self.config.max_turns = max_turns;
@@ -795,6 +804,7 @@ impl Session {
                 self.context_bytes() <= self.config.max_context_bytes,
                 "Context budget reached. Use /compact or increase the budget in /settings."
             );
+            self.refresh_mcp_events(events).await?;
             let session_id = self.id.to_string();
             let system = format!("{}{}", self.config.system_prompt, self.skill_context());
             let definitions = self.tool_definitions();
@@ -851,7 +861,80 @@ impl Session {
 
     /// Drop all MCP tool registrations and their connections.
     pub fn disconnect_mcp(&mut self) {
+        self.mcp = None;
+        self.mcp_status.clear();
         self.tools.remove_mcp();
+    }
+
+    pub(crate) fn install_mcp(&mut self, mut manager: crate::mcp::live::Manager) -> Result<usize> {
+        ensure!(
+            self.mcp.is_none(),
+            "Disconnect existing MCP connections before reconnecting"
+        );
+        let tools = manager.initial_tools();
+        let bytes = self
+            .tools
+            .definitions()
+            .into_iter()
+            .filter(|d| d.name.starts_with("mcp__"))
+            .chain(tools.iter().map(|tool| tool.definition()))
+            .try_fold(0usize, |sum, definition| -> Result<usize> {
+                Ok(sum.saturating_add(serde_json::to_vec(&definition)?.len()))
+            })?;
+        ensure!(
+            bytes <= 4 * 1024 * 1024,
+            "MCP catalog exceeds aggregate metadata limit"
+        );
+        let count = tools.len();
+        self.register_tools(tools)?;
+        self.mcp = Some(manager);
+        Ok(count)
+    }
+
+    /// Host-only, bounded notification stream. Server payloads are untrusted and
+    /// are never appended to model input. Lagged receivers must re-read state.
+    pub fn mcp_notifications(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<crate::mcp::Notification>> {
+        self.mcp.as_ref().map(|m| m.notifications())
+    }
+
+    pub fn mcp_connected(&self) -> bool {
+        self.mcp.is_some()
+    }
+
+    pub fn mcp_statuses(&self) -> BTreeMap<String, crate::mcp::Status> {
+        self.mcp.as_ref().map(|m| m.statuses()).unwrap_or_default()
+    }
+
+    /// Atomically apply complete server catalogs. Call only at a host interaction
+    /// boundary; the agent loop does this before each model request, never during
+    /// approval or a codemode invocation. Invalid candidates retain old tools.
+    pub fn refresh_mcp(&mut self) -> Result<()> {
+        if let Some(manager) = &mut self.mcp {
+            manager.apply_updates(&mut self.tools)?;
+        }
+        Ok(())
+    }
+
+    async fn refresh_mcp_events(&mut self, events: &mpsc::Sender<Event>) -> Result<()> {
+        // A bad remote update must not abort a conversation or install half a catalog.
+        let _ = self.refresh_mcp();
+        for (server, status) in self.mcp_statuses() {
+            let label = status.label().to_owned();
+            if self.mcp_status.get(&server) != Some(&label) {
+                self.mcp_status.insert(server.clone(), label.clone());
+                emit(
+                    events,
+                    Event::McpStatus {
+                        server,
+                        status: label,
+                    },
+                )
+                .await?;
+            }
+        }
+        Ok(())
     }
 
     fn tool_enabled(&self, name: &str) -> bool {

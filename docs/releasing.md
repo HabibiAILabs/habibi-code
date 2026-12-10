@@ -5,8 +5,8 @@
 3. Tag that tested commit and push the tag:
 
    ```sh
-   git tag -a v0.8.0 -m 'Habibi v0.8.0'
-   git push origin v0.8.0
+   git tag -a v0.9.0 -m 'Habibi v0.9.0'
+   git push origin v0.9.0
    ```
 
 4. The **Release** workflow rejects mismatched/non-stable version tags and selects a successful `ci.yml` run for the **exact tagged commit**. Only `push` or manual runs on `main` in this repository qualify; PR and fork runs never qualify. It downloads the four validated artifact IDs, checks their digests, verifies versioned archive names and contents, then generates `SHA256SUMS`. It does **not** rebuild or request macOS runners. It creates a draft and publishes it only after all assets are uploaded. A rerun can repair an unpublished draft; it refuses to modify an already published release.
@@ -57,7 +57,7 @@ curl -fsSL https://habibiailabs.github.io/habibi-code/install.sh | sh
 
 # Pinned version / custom directory (variables belong on sh's side of the pipe)
 curl -fsSL https://habibiailabs.github.io/habibi-code/install.sh | \
-  HABIBI_VERSION=v0.8.0 HABIBI_INSTALL_DIR="$HOME/bin" sh
+  HABIBI_VERSION=v0.9.0 HABIBI_INSTALL_DIR="$HOME/bin" sh
 ```
 
 For review-first installation, download the script to a file, inspect it, then execute it. The installer resolves the latest tag once and pins both the archive and checksum downloads to that tag. A checksum failure leaves an existing installation untouched. No automatic self-update, privilege escalation, shell-profile edits, or telemetry is performed.

@@ -1,3 +1,24 @@
+# Habibi v0.9.0
+
+Live MCP subscriptions and notifications, plus Rex resume interoperability.
+
+- Support MCP `2026-07-28` discovery and `subscriptions/listen` over stdio and Streamable HTTP, with legacy `2025-11-25` fallback.
+- Refresh added, changed, and removed tools atomically before the next model request, never during an approval or codemode invocation.
+- Keep session-owned connections alive even for zero-tool servers, with cancellation, bounded reconnect/backoff, resubscription, and catalog refresh after disconnect.
+- Expose configurable resource/prompt notification filters and a bounded library-host notification API. Progress/logging notifications do not become model input.
+- Keep long-lived HTTP subscriptions independent of the ordinary 120-second tool-call timeout.
+- Report `habibi --resume` directly to Rex instead of a shell wrapper, matching its process-identity checks.
+- Document the official Blender Lab stdio adapter and improve initialization-timeout guidance.
+
+Existing configurations automatically subscribe to tool-list changes. Configuration,
+credentials, and session journals remain compatible. Restart Habibi after upgrading.
+See [MCP subscriptions](https://github.com/HabibiAILabs/habibi-code/blob/v0.9.0/docs/mcp-2026-07-28.md)
+for configuration and host APIs. Resource browsing, model-facing resource-read/prompt-get
+tools, and interactive sampling/elicitation UI are not included. macOS binaries
+remain unsigned and not notarized.
+
+---
+
 # Habibi v0.8.0
 
 Rex terminal resume and faster, verified releases.

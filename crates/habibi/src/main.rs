@@ -299,12 +299,7 @@ impl Options {
 }
 
 async fn connect_mcp(session: &mut Session) -> Result<()> {
-    if !session.config().preferences.mcp_enabled
-        || session
-            .tool_definitions()
-            .iter()
-            .any(|d| d.name.starts_with("mcp__"))
-    {
+    if !session.config().preferences.mcp_enabled || session.mcp_connected() {
         return Ok(());
     }
     let path = base_dir("XDG_CONFIG_HOME", ".config")?.join("habibi/mcp.json");

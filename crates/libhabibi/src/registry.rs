@@ -154,6 +154,41 @@ impl ToolRegistry {
         Ok(())
     }
 
+    /// Validate a complete server replacement before removing any old entries.
+    pub(crate) fn replace_mcp_server(
+        &mut self,
+        server: &str,
+        tools: Vec<Arc<dyn Tool>>,
+    ) -> Result<()> {
+        let prefix = format!("mcp__{server}__");
+        let mut pending = Self {
+            entries: BTreeMap::new(),
+        };
+        for tool in tools {
+            ensure!(
+                tool.definition().name.starts_with(&prefix),
+                "MCP catalog namespace mismatch"
+            );
+            pending.register(tool)?;
+        }
+        let bytes = self
+            .entries
+            .iter()
+            .filter(|(name, _)| name.starts_with("mcp__") && !name.starts_with(&prefix))
+            .map(|(_, entry)| &entry.definition)
+            .chain(pending.entries.values().map(|entry| &entry.definition))
+            .try_fold(0usize, |sum, definition| -> Result<usize> {
+                Ok(sum.saturating_add(serde_json::to_vec(definition)?.len()))
+            })?;
+        ensure!(
+            bytes <= 4 * 1024 * 1024,
+            "MCP catalog exceeds aggregate metadata limit"
+        );
+        self.entries.retain(|name, _| !name.starts_with(&prefix));
+        self.entries.extend(pending.entries);
+        Ok(())
+    }
+
     pub fn remove_mcp(&mut self) {
         self.entries.retain(|name, _| !name.starts_with("mcp__"));
     }
@@ -241,5 +276,65 @@ mod tests {
             serde_json::from_str::<Value>(&output.render()).unwrap()["structuredContent"]["count"],
             3
         );
+    }
+}
+
+#[cfg(test)]
+mod mcp_replacement_tests {
+    use super::*;
+    struct StaticTool(ToolDefinition);
+    impl Tool for StaticTool {
+        fn definition(&self) -> ToolDefinition {
+            self.0.clone()
+        }
+        fn execute<'a>(&'a self, _: Value, _: ToolContext<'a>) -> ToolFuture<'a> {
+            Box::pin(async { Ok(ToolOutput::text("snapshot")) })
+        }
+    }
+    fn tool(name: &str, bytes: usize) -> Arc<dyn Tool> {
+        Arc::new(StaticTool(ToolDefinition {
+            name: name.into(),
+            description: "x".repeat(bytes),
+            schema: serde_json::json!({"type":"object"}),
+        }))
+    }
+    #[test]
+    fn replacement_is_atomic_scoped_and_accounts_for_replaced_not_historical_bytes() {
+        let mut r = ToolRegistry::new().unwrap();
+        r.register(tool("mcp__other__keep", 2 * 1024 * 1024))
+            .unwrap();
+        let old = tool("mcp__one__old", 1024 * 1024);
+        r.register(old.clone()).unwrap();
+        assert!(
+            r.replace_mcp_server("one", vec![tool("mcp__one__new", 3 * 1024 * 1024)])
+                .is_err()
+        );
+        assert!(r.handler("mcp__one__old").is_some());
+        for _ in 0..4 {
+            r.replace_mcp_server("one", vec![tool("mcp__one__new", 1024 * 1024)])
+                .unwrap();
+        }
+        assert!(r.handler("mcp__one__old").is_none());
+        assert!(r.handler("mcp__other__keep").is_some());
+        assert!(
+            r.validate("read", &serde_json::json!({"path":"file"}))
+                .is_ok()
+        );
+        assert_eq!(old.definition().name, "mcp__one__old"); // retained approval snapshot
+        assert!(
+            r.replace_mcp_server("one", vec![tool("mcp__other__keep", 0)])
+                .is_err()
+        );
+        assert!(
+            r.replace_mcp_server(
+                "one",
+                vec![tool("mcp__one__dup", 0), tool("mcp__one__dup", 0)]
+            )
+            .is_err()
+        );
+        assert!(r.handler("mcp__one__new").is_some());
+        r.replace_mcp_server("one", vec![]).unwrap();
+        assert!(r.handler("mcp__one__new").is_none());
+        assert!(r.handler("mcp__other__keep").is_some());
     }
 }

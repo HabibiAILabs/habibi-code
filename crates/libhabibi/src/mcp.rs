@@ -2,13 +2,17 @@
 use crate::{Session, Tool, ToolContext, ToolDefinition, ToolFuture, ToolOutput};
 use anyhow::{Context, Result, ensure};
 use rmcp::{
-    RoleClient, ServiceExt,
+    RoleClient,
     model::{
         CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, ProtocolVersion,
     },
-    service::RunningService,
+    service::{ClientLifecycleMode, ClientServiceExt, RunningService},
     transport::TokioChildProcess,
 };
+pub(crate) mod live;
+use live::{Client, Manager};
+pub use live::{Notification, Status, SubscriptionFilter};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path, process::Stdio, sync::Arc, time::Duration};
@@ -18,6 +22,9 @@ use std::{collections::BTreeMap, path::Path, process::Stdio, sync::Arc, time::Du
 pub struct Config {
     #[serde(rename = "mcpServers")]
     pub servers: BTreeMap<String, Server>,
+    /// Explicit per-server filters. Omitted entries default to tool-list changes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub subscriptions: BTreeMap<String, SubscriptionFilter>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -53,8 +60,9 @@ pub struct StdioServer {
 
 /// Connecting executes user-configured programs with the user's privileges.
 /// The caller must obtain trust for the configuration before calling this.
-/// Tool calls still require ordinary session approval. Connections live as long
-/// as their registered tools; dropping them closes the SDK service/child process.
+/// Tool calls still require ordinary session approval. Connections are owned by
+/// the session, including zero-tool servers; disconnecting or dropping the session
+/// cancels subscriptions and stops the SDK service/child process.
 pub async fn connect(session: &mut Session, config: Config) -> Result<usize> {
     connect_with_oauth_store(session, config, None).await
 }
@@ -65,83 +73,78 @@ pub async fn connect_with_oauth_store(
     config: Config,
     oauth_root: Option<&Path>,
 ) -> Result<usize> {
+    connect_with_subscriptions(session, config, oauth_root, BTreeMap::new()).await
+}
+
+/// Connect with per-server notification filters. Omitted servers subscribe to tool
+/// changes. Filters are explicit opt-ins; notifications never trigger model turns
+/// or tool execution. Hosts receive bounded, untrusted events through
+/// `Session::mcp_notifications`. Reconnect to change filters.
+pub async fn connect_with_subscriptions(
+    session: &mut Session,
+    config: Config,
+    oauth_root: Option<&Path>,
+    filters: BTreeMap<String, SubscriptionFilter>,
+) -> Result<usize> {
     ensure!(
-        config.servers.len() <= 32,
-        "At most 32 MCP servers are supported"
+        !session.mcp_connected(),
+        "Disconnect existing MCP connections before reconnecting"
     );
-    let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
-    let mut metadata_bytes = 0usize;
-    for (server, config) in config.servers {
-        if match &config {
-            Server::Stdio(s) => s.disabled,
-            Server::Http(s) => s.disabled,
-        } {
-            continue;
-        }
-        ensure!(
-            !server.is_empty()
-                && server.len() <= 24
-                && server
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-            "MCP server names must contain 1–24 ASCII letters, digits or hyphens"
-        );
-        let service = tokio::time::timeout(
-            Duration::from_secs(30),
-            start(&config, &session.config().workspace, oauth_root),
-        )
-        .await
-        .with_context(|| format!("MCP server {server}: initialization timed out after 30 seconds"))?
-        .with_context(|| format!("MCP server {server}: connection failed"))?;
-        let service = Arc::new(service);
+    let manager =
+        Manager::connect(config, &session.config().workspace, oauth_root, filters).await?;
+    session.install_mcp(manager)
+}
+
+async fn discover_tools(
+    server: &str,
+    service: &Arc<RunningService<RoleClient, Client>>,
+) -> Result<Vec<Arc<dyn Tool>>> {
+    if service
+        .peer_info()
+        .is_some_and(|info| info.capabilities.tools.is_none())
+    {
+        return Ok(Vec::new());
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
+        let mut bytes = 0;
         let mut cursor = None;
         let mut seen = std::collections::BTreeSet::new();
-        let discovered = tokio::time::timeout(Duration::from_secs(30), async {
-            let mut discovered = Vec::new();
-            loop {
-                let page = service
-                    .list_tools(cursor.clone().map(|cursor| {
-                        rmcp::model::PaginatedRequestParams::default().with_cursor(Some(cursor))
-                    }))
-                    .await
-                    .map_err(|_| {
-                        anyhow::anyhow!(
-                            "MCP tool discovery failed; check connection and authentication"
-                        )
-                    })?;
-                for tool in page.tools {
-                    let definition = tool_definition(&server, &tool, &mut metadata_bytes)?;
-                    discovered.push((tool.name.to_string(), definition));
-                }
-                ensure!(
-                    discovered.len() <= 256,
-                    "MCP server exposes more than 256 tools"
-                );
-                cursor = page.next_cursor;
-                if let Some(next) = &cursor {
-                    ensure!(
-                        seen.insert(next.clone()),
-                        "MCP repeated a pagination cursor"
-                    );
-                } else {
-                    break;
-                }
+        loop {
+            let page = service
+                .list_tools(cursor.clone().map(|cursor| {
+                    rmcp::model::PaginatedRequestParams::default().with_cursor(Some(cursor))
+                }))
+                .await
+                .map_err(|_| anyhow::anyhow!("MCP tool discovery failed"))?;
+            for tool in page.tools {
+                tools.push(Arc::new(McpTool {
+                    definition: tool_definition(server, &tool, &mut bytes)?,
+                    remote_name: tool.name.to_string(),
+                    service: service.clone(),
+                }));
+                ensure!(tools.len() <= 256, "MCP server exposes more than 256 tools");
             }
-            Ok::<_, anyhow::Error>(discovered)
-        })
-        .await
-        .context("MCP tool discovery timed out")??;
-        for (remote_name, definition) in discovered {
-            tools.push(Arc::new(McpTool {
-                definition,
-                remote_name,
-                service: service.clone(),
-            }));
+            cursor = page.next_cursor;
+            if let Some(next) = &cursor {
+                ensure!(
+                    seen.insert(next.clone()),
+                    "MCP repeated a pagination cursor"
+                );
+            } else {
+                break;
+            }
         }
-    }
-    let count = tools.len();
-    session.register_tools(tools)?;
-    Ok(count)
+        // Validate the entire candidate before publishing it. Never expose a
+        // partially refreshed catalog or raw remote schema diagnostics.
+        let mut validation = crate::registry::ToolRegistry::new()?;
+        validation.register_many(tools.clone()).map_err(|_| {
+            anyhow::anyhow!("MCP catalog contains invalid or duplicate tool definitions")
+        })?;
+        Ok(tools)
+    })
+    .await
+    .context("MCP tool discovery timed out")?
 }
 
 // Large APIs can legitimately expose verbose descriptions and nested schemas.
@@ -179,8 +182,7 @@ fn tool_definition(
     Ok(definition)
 }
 
-// `serve` uses initialize, not the newer server/discover lifecycle. Do not let
-// SDK upgrades silently advertise a protocol that removed that handshake.
+// Legacy fallback identity; modern requests get metadata from the lifecycle SDK.
 fn client_config() -> ClientConfig {
     ClientConfig::new(
         ClientCapabilities::default(),
@@ -189,20 +191,63 @@ fn client_config() -> ClientConfig {
     .with_protocol_version(ProtocolVersion::V_2025_11_25)
 }
 
+// Static advice only: never infer a protocol from a port or echo an endpoint.
+fn transport_hint(config: &Server) -> &'static str {
+    match config {
+        Server::Http(_) => {
+            " HTTP MCP requires a Streamable HTTP adapter endpoint, not a raw TCP bridge. For Blender Lab, launch the official blender-mcp adapter over stdio and set BLENDER_MCP_PORT to the add-on bridge port; see docs/blender-mcp.md. Changing only the URL port/path does not convert a bridge to MCP."
+        }
+        Server::Stdio(_) => "",
+    }
+}
+
+#[cfg(test)]
+async fn initialize(
+    config: &Server,
+    workspace: &Path,
+    oauth_root: Option<&Path>,
+    timeout: Duration,
+) -> Result<RunningService<RoleClient, Client>> {
+    tokio::time::timeout(timeout, start(config, workspace, oauth_root))
+        .await
+        .with_context(|| format!(
+            "initialization timed out after {} seconds; check server availability and transport.{}",
+            timeout.as_secs(), transport_hint(config)
+        ))?
+        .with_context(|| format!("MCP initialization failed.{}", transport_hint(config)))
+}
+
+#[cfg(test)]
 async fn start(
     config: &Server,
     workspace: &Path,
     oauth_root: Option<&Path>,
-) -> Result<RunningService<RoleClient, ClientConfig>> {
+) -> Result<RunningService<RoleClient, Client>> {
+    start_with_client(config, workspace, oauth_root, Client::default()).await
+}
+
+fn lifecycle() -> ClientLifecycleMode {
+    ClientLifecycleMode::Auto {
+        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        legacy_version: Some(ProtocolVersion::V_2025_11_25),
+    }
+}
+
+async fn start_with_client(
+    config: &Server,
+    workspace: &Path,
+    oauth_root: Option<&Path>,
+    handler: Client,
+) -> Result<RunningService<RoleClient, Client>> {
     match config {
-        Server::Stdio(config) => start_stdio(config, workspace).await,
+        Server::Stdio(config) => start_stdio(config, workspace, handler).await,
         Server::Http(config) => {
             use rmcp::transport::{
                 StreamableHttpClientTransport,
                 streamable_http_client::StreamableHttpClientTransportConfig,
             };
             validate_url(&config.url)?;
-            let client = http_client()?;
+            let client = build_http_client(false)?;
             let mut transport_config =
                 StreamableHttpClientTransportConfig::with_uri(config.url.clone());
             if let Some(variable) = &config.bearer_token_env {
@@ -221,15 +266,15 @@ async fn start(
                     let client = rmcp::transport::auth::AuthClient::new(client, manager);
                     let transport =
                         StreamableHttpClientTransport::with_client(client, transport_config);
-                    return client_config()
-                        .serve(transport)
+                    return handler
+                        .serve_with_lifecycle(transport, lifecycle())
                         .await
                         .map_err(handshake_error);
                 }
             }
             let transport = StreamableHttpClientTransport::with_client(client, transport_config);
-            client_config()
-                .serve(transport)
+            handler
+                .serve_with_lifecycle(transport, lifecycle())
                 .await
                 .map_err(handshake_error)
         }
@@ -295,6 +340,10 @@ fn handshake_error_ref(error: &rmcp::service::ClientInitializeError) -> anyhow::
 }
 
 pub(crate) fn http_client() -> Result<reqwest_mcp::Client> {
+    build_http_client(true)
+}
+
+fn build_http_client(bounded: bool) -> Result<reqwest_mcp::Client> {
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -302,13 +351,16 @@ pub(crate) fn http_client() -> Result<reqwest_mcp::Client> {
     .with_safe_default_protocol_versions()?
     .with_root_certificates(roots)
     .with_no_client_auth();
-    reqwest_mcp::Client::builder()
+    let builder = reqwest_mcp::Client::builder()
         .tls_backend_preconfigured(tls)
         .redirect(reqwest_mcp::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(Into::into)
+        .connect_timeout(Duration::from_secs(15));
+    let builder = if bounded {
+        builder.timeout(Duration::from_secs(120))
+    } else {
+        builder
+    };
+    builder.build().map_err(Into::into)
 }
 
 pub(crate) fn validate_url(raw: &str) -> Result<()> {
@@ -338,7 +390,8 @@ pub(crate) fn validate_url(raw: &str) -> Result<()> {
 async fn start_stdio(
     config: &StdioServer,
     workspace: &Path,
-) -> Result<RunningService<RoleClient, ClientConfig>> {
+    handler: Client,
+) -> Result<RunningService<RoleClient, Client>> {
     ensure!(!config.command.is_empty(), "Empty MCP command");
     let mut command = tokio::process::Command::new(&config.command);
     command
@@ -361,8 +414,8 @@ async fn start_stdio(
     let (transport, _) = TokioChildProcess::builder(command)
         .stderr(Stdio::null())
         .spawn()?;
-    client_config()
-        .serve(transport)
+    handler
+        .serve_with_lifecycle(transport, lifecycle())
         .await
         .map_err(handshake_error)
 }
@@ -370,7 +423,7 @@ async fn start_stdio(
 struct McpTool {
     definition: ToolDefinition,
     remote_name: String,
-    service: Arc<RunningService<RoleClient, ClientConfig>>,
+    service: Arc<RunningService<RoleClient, Client>>,
 }
 impl Tool for McpTool {
     fn definition(&self) -> ToolDefinition {
@@ -408,6 +461,95 @@ impl Tool for McpTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn raw_bridge_timeout_explains_adapter_without_disclosing_url() {
+        use tokio::{io::AsyncReadExt, net::TcpListener};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Like the Blender bridge, wait for a NUL instead of answering HTTP.
+        let bridge = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut byte = [0];
+            while socket.read_exact(&mut byte).await.is_ok() && byte[0] != 0 {}
+        });
+        let config = Server::Http(HttpServer {
+            disabled: false,
+            url: format!("http://{addr}/PRIVATE"),
+            bearer_token_env: None,
+        });
+        let error = initialize(&config, Path::new("."), None, Duration::from_millis(100))
+            .await
+            .expect_err("raw bridge cannot initialize MCP");
+        let message = format!("{error:#}");
+        assert!(message.contains("timed out"));
+        assert!(message.contains("official blender-mcp adapter over stdio"));
+        assert!(message.contains("BLENDER_MCP_PORT"));
+        assert!(!message.contains("PRIVATE"));
+        assert!(!message.contains(&addr.to_string()));
+        bridge.abort();
+        let stdio = Server::Stdio(StdioServer {
+            command: "missing".into(),
+            args: vec![],
+            disabled: false,
+            env_from: BTreeMap::new(),
+        });
+        assert_eq!(transport_hint(&stdio), "");
+    }
+
+    /// Explicit opt-in only: runs official adapter code and reads a live Blender.
+    #[tokio::test]
+    #[ignore = "requires official blender-mcp adapter and running Blender Lab bridge; see docs/blender-mcp.md"]
+    async fn official_blender_stdio_read_only() {
+        let adapter = std::env::var("HABIBI_TEST_BLENDER_ADAPTER").expect("absolute adapter path");
+        assert!(Path::new(&adapter).is_absolute());
+        let port = std::env::var("HABIBI_TEST_BLENDER_PORT").expect("explicit bridge port");
+        let port: u16 = port.parse().unwrap();
+        let config: Config = serde_json::from_value(serde_json::json!({"mcpServers": {
+            "Blender": {"command":"/usr/bin/env", "args":[
+                "BLENDER_MCP_HOST=127.0.0.1", format!("BLENDER_MCP_PORT={port}"),
+                adapter, "--transport", "stdio"
+            ]}
+        }}))
+        .unwrap();
+        let service = initialize(
+            &config.servers["Blender"],
+            Path::new("."),
+            None,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        let tools = service.list_tools(None).await.unwrap();
+        let mut total = 0;
+        for tool in &tools.tools {
+            tool_definition("Blender", tool, &mut total).unwrap();
+        }
+        assert!(tools.tools.iter().any(|t| t.name == "execute_blender_code"));
+        let tool = McpTool {
+            definition: tool_definition(
+                "Blender",
+                tools
+                    .tools
+                    .iter()
+                    .find(|t| t.name == "execute_blender_code")
+                    .unwrap(),
+                &mut 0,
+            )
+            .unwrap(),
+            remote_name: "execute_blender_code".into(),
+            service: Arc::new(service),
+        };
+        let result = tool.execute(
+            serde_json::json!({"code": "import bpy\nresult = {'habibi_read_only_probe': True, 'version': bpy.app.version_string, 'objects': len(bpy.data.objects)}"}),
+            ToolContext { workspace: Path::new("."), cancel: tokio_util::sync::CancellationToken::new() },
+        ).await.unwrap();
+        assert!(!result.is_error);
+        let output = result.structured.unwrap().to_string();
+        assert!(output.contains("habibi_read_only_probe"), "{output}");
+        assert!(output.contains("version"), "{output}");
+        println!("{output}");
+    }
+
     #[test]
     fn remote_urls_require_secure_transport_and_explicit_credentials() {
         for url in [
@@ -573,6 +715,11 @@ mod tests {
                         stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
                         return;
                     }
+                    if message["method"] == "server/discover" {
+                        let body = serde_json::json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32601,"message":"unsupported"}}).to_string();
+                        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes()).await.unwrap();
+                        return;
+                    }
                     let result = match message["method"].as_str().unwrap() {
                         "initialize" => {
                             assert_eq!(message["params"]["protocolVersion"], "2025-11-25");
@@ -625,3 +772,7 @@ mod tests {
         server.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "mcp/tests.rs"]
+mod subscription_tests;

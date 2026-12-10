@@ -600,7 +600,22 @@ impl Manager {
     }
     fn save(&self) -> Result<()> {
         validate(&self.servers)?;
-        let bytes = serde_json::to_vec_pretty(&json!({"mcpServers":self.servers}))?;
+        // Filters are host policy, edited in JSON rather than this server editor.
+        // Preserve them for unchanged server identities; never transfer a URI
+        // subscription implicitly to a renamed/new server.
+        let mut subscriptions = self
+            .original
+            .as_ref()
+            .map(|bytes| serde_json::from_slice::<libhabibi::mcp::Config>(bytes))
+            .transpose()?
+            .map(|config| config.subscriptions)
+            .unwrap_or_default();
+        subscriptions.retain(|name, _| self.servers.contains_key(name));
+        let mut value = json!({"mcpServers":self.servers});
+        if !subscriptions.is_empty() {
+            value["subscriptions"] = serde_json::to_value(subscriptions)?;
+        }
+        let bytes = serde_json::to_vec_pretty(&value)?;
         ensure!(bytes.len() <= 1024 * 1024, "Config exceeds 1 MiB");
         let current = match std::fs::read(&self.path) {
             Ok(bytes) => Some(bytes),
@@ -1239,5 +1254,35 @@ mod tests {
         ] {
             assert!(validate(&BTreeMap::from([("test".into(), value)])).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod subscription_config_tests {
+    use super::*;
+    #[test]
+    fn saving_server_edits_preserves_explicit_filters_without_reassigning_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        std::fs::write(&path, serde_json::to_vec(&json!({
+            "mcpServers": {"keep":{"command":"never-start"}, "remove":{"command":"never-start"}},
+            "subscriptions": {"keep":{"toolsListChanged":true,"resourceSubscriptions":["file:///fixture"]}, "remove":{"promptsListChanged":true}}
+        })).unwrap()).unwrap();
+        let mut manager = Manager::load(path.clone()).unwrap();
+        manager.servers.remove("remove");
+        manager
+            .servers
+            .insert("new".into(), json!({"command":"never-start"}));
+        manager.save().unwrap();
+        let config: libhabibi::mcp::Config =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(config.subscriptions.len(), 1);
+        assert_eq!(
+            config.subscriptions["keep"]
+                .resource_subscriptions
+                .as_deref()
+                .unwrap(),
+            ["file:///fixture"]
+        );
     }
 }

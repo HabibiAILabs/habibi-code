@@ -37,10 +37,10 @@ def reports(data):
 
 
 class Terminal:
-    def __init__(self, env, cwd, args):
+    def __init__(self, env, cwd, args, executable=str(BINARY)):
         self.master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
-        self.process = subprocess.Popen([str(BINARY), *args], stdin=slave, stdout=slave,
+        self.process = subprocess.Popen([executable, *args], stdin=slave, stdout=slave,
                                         stderr=slave, cwd=cwd, env=env, start_new_session=True)
         os.close(slave)
         self.data = bytearray()
@@ -89,9 +89,8 @@ with tempfile.TemporaryDirectory(prefix="habibi-resume-", dir="/tmp") as temp:
         report = reports(terminal.data)[0]
         assert int(report["pid"]) == terminal.process.pid
         argv = report["argv"]
-        assert argv[:4] == ["/bin/sh", "-c", 'cd "$1" && exec habibi --resume "$2"', "habibi-resume"]
-        assert Path(argv[4]) == workspace.resolve()
-        journal = Path(argv[5])
+        assert len(argv) == 3 and argv[:2] == ["habibi", "--resume"]
+        journal = Path(argv[2])
         assert journal.is_absolute() and journal.is_file()
         assert TOKEN not in journal.read_text()
         terminal.process.send_signal(signal.SIGCONT)
@@ -99,16 +98,28 @@ with tempfile.TemporaryDirectory(prefix="habibi-resume-", dir="/tmp") as temp:
         terminal.close()
         assert reports(terminal.data)[-1].get("clear") == "1"
 
-        # Exercise the reported wrapper, with a fake habibi that records arguments.
-        mock = root / "bin"
-        mock.mkdir()
-        script = mock / "habibi"
-        script.write_text('#!/bin/sh\nprintf "%s\\n" "$PWD" "$1" "$2"\n')
-        script.chmod(0o755)
-        output = subprocess.check_output(argv, cwd=root, env={**env, "PATH": str(mock)}, text=True)
-        assert output.splitlines() == [str(workspace.resolve()), "--resume", str(journal)]
-        assert not (root / "BAD").exists()
-        assert not (workspace / "BAD").exists()
+        # Execute the exact reported argv through PATH, from a different directory.
+        # Also exercise a journal filename containing literal shell metacharacters.
+        binary_dir = root / "bin"
+        binary_dir.mkdir()
+        (binary_dir / "habibi").symlink_to(BINARY)
+        env["PATH"] = str(binary_dir) + os.pathsep + env.get("PATH", "")
+        for target in (journal, journal.with_name("session ' $(touch BAD); file.jsonl")):
+            if target != journal:
+                journal.rename(target)
+            expected = ["habibi", "--resume", str(target)]
+            resumed = Terminal(env, root, expected[1:], executable=expected[0])
+            terminals.append(resumed)
+            resumed.wait(lambda: b"Prompt" in resumed.data and bool(reports(resumed.data)))
+            assert reports(resumed.data)[0]["argv"] == expected
+            plain = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", bytes(resumed.data))
+            # Ratatui skips blank cells using cursor movements on first paint.
+            assert ("Workspace:" + str(workspace.resolve())).replace(" ", "").encode() in plain.replace(b" ", b"")
+            resumed.close()
+            assert reports(resumed.data)[-1].get("clear") == "1"
+            assert not (root / "BAD").exists() and not (workspace / "BAD").exists()
+            if target != journal:
+                target.rename(journal)
 
         for sig in (signal.SIGTERM, signal.SIGHUP):
             resumed = Terminal(env, root, ["--resume", str(journal)])
@@ -135,4 +146,4 @@ with tempfile.TemporaryDirectory(prefix="habibi-resume-", dir="/tmp") as temp:
                 terminal.process.kill()
                 terminal.process.wait()
                 os.close(terminal.master)
-print("Program resume: signed reports, safe cd wrapper, resume, SIGCONT, quit, signals, opt-out and non-TUI modes passed")
+print("Program resume: signed reports, direct argv, saved workspace, literal paths, resume, SIGCONT, quit, signals, opt-out and non-TUI modes passed")

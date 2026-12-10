@@ -267,6 +267,9 @@ pub(crate) fn secret_command(
 fn event_json(event: Event) -> Value {
     match event {
         Event::RunStarted => json!({"event":"run_started"}),
+        Event::McpStatus { server, status } => {
+            json!({"event":"mcp_status","server":server,"status":status})
+        }
         Event::ProviderRetry {
             retry,
             max_retries,

@@ -587,6 +587,11 @@ mod tests {
                             let message: serde_json::Value = serde_json::from_str(&body).unwrap();
                             if message.get("id").is_none() {
                                 ("202 Accepted", json!({}))
+                            } else if message["method"] == "server/discover" {
+                                (
+                                    "200 OK",
+                                    json!({"jsonrpc":"2.0", "id":message["id"], "error":{"code":-32601,"message":"legacy fixture"}}),
+                                )
                             } else {
                                 let result = match message["method"].as_str().unwrap() {
                                     "initialize" => {

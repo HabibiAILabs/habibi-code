@@ -832,6 +832,9 @@ impl View {
     }
     fn event(&mut self, event: Event) {
         match event {
+            Event::McpStatus { server, status } => {
+                self.message(&format!("MCP {server}: {status}"));
+            }
             Event::ProviderRetry {
                 retry,
                 max_retries,
@@ -1108,7 +1111,7 @@ async fn run_session(
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut program_status = crate::program_status::Reporter::terminal();
     program_status.report(crate::program_status::Status::Idle);
-    program_resume.report(&session.config().workspace, &path);
+    program_resume.report(&path);
     let mut continued = crate::program_resume::ContinueSignal::new();
     let mut view = View {
         lines: VecDeque::new(),
@@ -1219,7 +1222,7 @@ async fn run_session(
             // Render at most once per frame, not once per token or tool-output chunk.
             tokio::select! {
                 _ = continued.recv() => {
-                    program_resume.report(&current_config.workspace, &path);
+                    program_resume.report(&path);
                     dirty = true;
                 }
                 Some(request) = control.requests.recv() => {

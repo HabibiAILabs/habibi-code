@@ -2,13 +2,21 @@
 
 A small, native Rust coding-agent prototype: **`libhabibi` owns the agent loop; `habibi` is its full-screen terminal frontend.** No external JavaScript runtime, Habibi daemon, or provider-agent subprocess (Ollama runs as a separate server). Optional code mode embeds QuickJS; explicitly configured MCP servers may run as child processes. Without MCP connections, a best-effort background GitHub release check is the only idle network activity; it never contacts model providers.
 
-## Unreleased: Rex resume interoperability
+## What's new in v0.9.0: MCP subscriptions
 
-The local development fix makes resume reports name `habibi` directly instead of a shell wrapper, matching
+MCP now supports the `2026-07-28` discovery and `subscriptions/listen` lifecycle,
+with legacy fallback. Tool-list changes refresh catalogs at safe model-turn
+boundaries; session-owned connections handle cancellation and bounded recovery.
+Library hosts can also consume resource/prompt changes and progress/logging through
+a bounded notification API. See [MCP subscriptions](docs/mcp-2026-07-28.md).
+
+## v0.9.0: Rex resume interoperability
+
+The interoperability fix makes resume reports name `habibi` directly instead of a shell wrapper, matching
 Rex's process-identity checks. See [Rex trust configuration](#rex-trust-configuration)
-for a journal-directory-scoped rule and verification steps. This fix is not in v0.8.0.
+for a journal-directory-scoped rule and verification steps. This fix is included in v0.9.0.
 
-## What's new in v0.8.0
+## Previous release: v0.8.0
 
 **Rex terminal resume:** Habibi registers a signed command that changes back to
 its workspace and runs `habibi --resume` with the current session journal. Session
@@ -217,6 +225,9 @@ approval handling, cancellation, and lifecycle details.
 
 ### MCP and code mode (experimental)
 
+**Blender Lab:** use the [official adapter setup guide](docs/blender-mcp.md)
+for stdio MCP. The Blender add-on's raw TCP listener is not an HTTP MCP endpoint.
+
 MCP and code mode are enabled by default, independently toggleable in `/settings`.
 Preferences persist in the session and user defaults. MCP reads only
 `$XDG_CONFIG_HOME/habibi/mcp.json` (default `~/.config/habibi/mcp.json`);
@@ -337,8 +348,13 @@ not already selected a crypto provider.
 Tools are discovered on connection and named `mcp__SERVER__TOOL`. Server names use
 1–24 ASCII letters, digits or hyphens; the complete tool identifier must fit
 64 ASCII letters, digits, underscores or hyphens. Invalid/colliding definitions
-fail connection rather than silently aliasing tools. MCP resources, prompts,
-server-initiated sampling/elicitation, and live catalog refresh are not supported.
+fail connection rather than silently aliasing tools. Modern `2026-07-28`
+subscriptions and legacy tool-list notifications drive atomic catalog refreshes
+before the next model request, never during approval or codemode execution.
+Resource/prompt change filters and a bounded notification stream are available to
+library hosts; resource browsing and interactive sampling/elicitation UI are not
+provided. See [subscription configuration, lifecycle, and host
+APIs](docs/mcp-2026-07-28.md). Subscription streams have no fixed 120-second lifetime.
 Tool errors and structured MCP results are preserved; image blocks are currently
 JSON, not rendered images. Calls time out after 120 seconds; timeout/cancellation
 cannot roll back remote side effects.
@@ -550,7 +566,7 @@ a `/bin/sh -c` wrapper reports `sh`, not Habibi, and cannot satisfy that check.
 The report contains the canonical journal path, not conversation content. The
 token is removed before starting the runtime, so children do not inherit it.
 
-**Unreleased interoperability fix:** v0.8.0 reports the shell wrapper. The direct
+**Fixed in v0.9.0:** v0.8.0 reports the shell wrapper. The direct
 argv behavior described here requires a build containing this fix; adding a
 Habibi trust rule alone does not repair the v0.8.0 report. Do not trust `sh -c`
 as a workaround.

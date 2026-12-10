@@ -21,9 +21,8 @@ impl Token {
     }
 }
 
-// Positional arguments, not interpolated shell source: spaces, quotes, $(), etc.
-// remain literal paths. cd failing must not start Habibi in another directory.
-const SCRIPT: &str = "cd \"$1\" && exec habibi --resume \"$2\"";
+// Report the running program, not a shell wrapper: Rex cross-checks process identity.
+// --resume restores the workspace from the journal, independently of launch cwd.
 const MAX_SEQUENCE_BYTES: usize = 2048;
 
 fn signed(token: &Token, body: &str) -> String {
@@ -34,24 +33,11 @@ fn signed(token: &Token, body: &str) -> String {
     format!("\x1b]7577;{body}:mac={:x}\x1b\\", hash.finalize())
 }
 
-fn resume_sequence(
-    token: &Token,
-    pid: u32,
-    time: u64,
-    cwd: &Path,
-    journal: &Path,
-) -> Option<String> {
-    if !cwd.is_absolute() || !journal.is_absolute() {
+fn resume_sequence(token: &Token, pid: u32, time: u64, journal: &Path) -> Option<String> {
+    if !journal.is_absolute() {
         return None;
     }
-    let argv = [
-        "/bin/sh",
-        "-c",
-        SCRIPT,
-        "habibi-resume",
-        cwd.to_str()?,
-        journal.to_str()?,
-    ];
+    let argv = ["habibi", "--resume", journal.to_str()?];
     if argv.iter().any(|arg| arg.chars().any(char::is_control)) {
         return None;
     }
@@ -79,16 +65,13 @@ impl Reporter<io::Stdout> {
     }
 }
 impl<W: Write> Reporter<W> {
-    pub fn report(&mut self, cwd: &Path, journal: &Path) {
+    pub fn report(&mut self, journal: &Path) {
         let Some(token) = &self.token else { return };
         let Some(time) = now() else { return };
-        let sequence = cwd
+        let sequence = journal
             .canonicalize()
             .ok()
-            .zip(journal.canonicalize().ok())
-            .and_then(|(cwd, journal)| {
-                resume_sequence(token, std::process::id(), time, &cwd, &journal)
-            })
+            .and_then(|journal| resume_sequence(token, std::process::id(), time, &journal))
             // Clear an older session if the new command cannot be represented safely.
             .unwrap_or_else(|| {
                 signed(
@@ -175,9 +158,8 @@ mod tests {
 
     #[test]
     fn paths_are_separate_arguments_and_invalid_commands_are_not_reported() {
-        let cwd = Path::new("/tmp/project ' $(echo danger); space");
         let journal = Path::new("/tmp/session ' \" $.jsonl");
-        let report = resume_sequence(&token(), 123, 456, cwd, journal).unwrap();
+        let report = resume_sequence(&token(), 123, 456, journal).unwrap();
         let argv = report
             .split(":argv=")
             .nth(1)
@@ -189,17 +171,7 @@ mod tests {
             .split(',')
             .map(|a| String::from_utf8(STANDARD.decode(a).unwrap()).unwrap())
             .collect();
-        assert_eq!(
-            decoded,
-            [
-                "/bin/sh",
-                "-c",
-                SCRIPT,
-                "habibi-resume",
-                cwd.to_str().unwrap(),
-                journal.to_str().unwrap()
-            ]
-        );
+        assert_eq!(decoded, ["habibi", "--resume", journal.to_str().unwrap()]);
         assert!(!report.contains(&"a".repeat(22)));
         for bad in [
             "relative",
@@ -207,8 +179,16 @@ mod tests {
             "/tmp/\u{85}",
             &format!("/{}", "x".repeat(3000)),
         ] {
-            assert!(resume_sequence(&token(), 123, 456, Path::new(bad), journal).is_none());
+            assert!(resume_sequence(&token(), 123, 456, Path::new(bad)).is_none());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_journal_is_not_reported() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/session-\xff.jsonl"));
+        assert!(resume_sequence(&token(), 123, 456, path).is_none());
     }
 
     #[test]
@@ -222,9 +202,9 @@ mod tests {
             writer: Vec::new(),
             token: Some(token()),
         };
-        reporter.report(dir.path(), &one);
-        reporter.report(dir.path(), &two);
-        reporter.report(dir.path(), &dir.path().join("missing"));
+        reporter.report(&one);
+        reporter.report(&two);
+        reporter.report(&dir.path().join("missing"));
         reporter.clear();
         let output = String::from_utf8(reporter.writer).unwrap();
         assert_eq!(output.matches("\x1b]7577;").count(), 4);
@@ -235,7 +215,7 @@ mod tests {
             writer: Vec::new(),
             token: None,
         };
-        disabled.report(dir.path(), &one);
+        disabled.report(&one);
         disabled.clear();
         assert!(disabled.writer.is_empty());
     }
