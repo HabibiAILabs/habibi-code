@@ -6,3 +6,6 @@ __pycache__/
 .DS_Store
 .env
 .env.*
+
+# Local visual-output experiments
+/artifacts/

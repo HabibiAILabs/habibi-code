@@ -1,3 +1,28 @@
+# Habibi v0.9.1
+
+Rich Markdown tables and inline image/HTML previews.
+
+- Render Markdown tables with aligned columns, borders, wrapping, Unicode support, and stacked records on narrow terminals.
+- Show local PNG, JPEG, GIF, and WebP images and completed `html-render` blocks as inline thumbnails in Kitty-graphics-compatible terminals.
+- Click a thumbnail to enlarge it; Esc returns to the transcript, Tab toggles Preview/Source, and `c` copies source. `/preview` provides keyboard-only browsing.
+- Clip thumbnails during scrolling, reposition them on resize, hide them behind dialogs, and clean up graphics on exit. Render only visible thumbnails and limit concurrent HTML captures to two.
+- Capture static HTML using Chromium or Google Chrome with sanitization, a restrictive content policy, a separate temporary profile, bounded inputs, timeouts, and process cleanup. Scripts and external assets are blocked; ordinary `html` fences remain code.
+- Supply transient frontend-specific formatting examples to the model without changing saved prompts, journals, or headless output.
+- Add renderer, safety, and terminal-protocol regression tests, including automatic inline output, click-to-enlarge, source controls, resize, cleanup, and unchanged journal history.
+
+Existing configuration, credentials, and journals remain compatible. Restart Habibi
+after upgrading. Graphics require Kitty protocol support; there is no capability
+probe or non-Kitty fallback yet. HTML previews additionally require Chromium or
+Google Chrome and run automatically for visible completed blocks. Previews are
+static, not interactive web pages. The updated Rex Client was visually confirmed
+by the user; this does not imply compatibility with every Rex client or terminal.
+macOS binaries remain unsigned and not notarized.
+
+See [rich output](https://github.com/HabibiAILabs/habibi-code/blob/v0.9.1/docs/rich-output.md)
+for syntax, controls, dependencies, and limits.
+
+---
+
 # Habibi v0.9.0
 
 Live MCP subscriptions and notifications, plus Rex resume interoperability.

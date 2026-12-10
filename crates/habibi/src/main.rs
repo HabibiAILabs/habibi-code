@@ -9,6 +9,7 @@ mod mcp_ui;
 mod program_resume;
 mod program_status;
 mod resume_ui;
+mod rich;
 mod secure_ui;
 mod tui;
 mod update;

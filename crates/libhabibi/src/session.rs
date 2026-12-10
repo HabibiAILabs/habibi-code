@@ -254,6 +254,7 @@ pub struct Session {
     tool_history: Vec<Message>,
     mcp: Option<crate::mcp::live::Manager>,
     mcp_status: BTreeMap<String, String>,
+    output_instructions: String,
 }
 
 impl Drop for Session {
@@ -305,6 +306,7 @@ impl Session {
             tool_history: Vec::new(),
             mcp: None,
             mcp_status: BTreeMap::new(),
+            output_instructions: String::new(),
         })
     }
 
@@ -468,6 +470,17 @@ impl Session {
             .iter()
             .map(|(name, skill)| (name.clone(), skill.description()))
             .collect()
+    }
+
+    /// Trusted frontend formatting capabilities; transient, replaced rather than appended,
+    /// and deliberately not persisted into journals used by other frontends.
+    pub fn set_output_instructions(&mut self, instructions: &str) -> Result<()> {
+        ensure!(
+            instructions.len() <= 16 * 1024,
+            "Output instructions exceed 16 KiB"
+        );
+        self.output_instructions = instructions.into();
+        Ok(())
     }
 
     pub fn config(&self) -> &SessionConfig {
@@ -655,7 +668,7 @@ impl Session {
     }
 
     pub fn context_bytes(&self) -> usize {
-        self.context_bytes + self.skill_context().len()
+        self.context_bytes + self.skill_context().len() + self.output_instructions.len()
     }
 
     fn skill_context(&self) -> String {
@@ -806,7 +819,12 @@ impl Session {
             );
             self.refresh_mcp_events(events).await?;
             let session_id = self.id.to_string();
-            let system = format!("{}{}", self.config.system_prompt, self.skill_context());
+            let system = format!(
+                "{}{}{}",
+                self.config.system_prompt,
+                self.output_instructions,
+                self.skill_context()
+            );
             let definitions = self.tool_definitions();
             let completion = tokio::select! {
                 biased;
@@ -1219,7 +1237,7 @@ impl Session {
             self.context_bytes() as f64 * 100.0 / self.config.max_context_bytes as f64,
             self.context_bytes,
             self.skill_context().len(),
-            self.config.system_prompt.len()
+            self.config.system_prompt.len() + self.output_instructions.len()
         );
         for (label, bytes) in [
             (
@@ -1256,7 +1274,10 @@ impl Session {
         let definitions: Vec<_> = self.tool_definitions().into_iter().map(|d| serde_json::json!({"name": d.name, "description": d.description, "schema": d.schema})).collect();
         let mut sections = vec![
             ("Overview".into(), overview),
-            ("System prompt".into(), self.config.system_prompt.clone()),
+            (
+                "System prompt".into(),
+                format!("{}{}", self.config.system_prompt, self.output_instructions),
+            ),
             ("Skills (catalog + sticky)".into(), self.skill_context()),
             (
                 "Tool definitions".into(),
@@ -1419,6 +1440,31 @@ mod tests {
         net::TcpListener,
     };
 
+    #[test]
+    fn frontend_output_instructions_are_transient_bounded_and_inspectable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = super::SessionConfig::new(Provider::Ollama, dir.path());
+        config.discover_skills = false;
+        let auth = AuthStore::new(dir.path().join("auth"));
+        let mut session = Session::new(config, auth.clone()).unwrap();
+        let before = session.context_bytes();
+        session.set_output_instructions("\nFORMAT EXAMPLE").unwrap();
+        assert_eq!(session.context_bytes(), before + "\nFORMAT EXAMPLE".len());
+        assert!(
+            session
+                .inspect_context()
+                .iter()
+                .any(|(name, text)| name == "System prompt" && text.contains("FORMAT EXAMPLE"))
+        );
+        session.set_output_instructions("replacement").unwrap();
+        assert_eq!(session.context_bytes(), before + "replacement".len());
+        assert!(
+            session
+                .set_output_instructions(&"x".repeat(16 * 1024 + 1))
+                .is_err()
+        );
+        assert!(!session.config().system_prompt.contains("replacement"));
+    }
     #[test]
     fn skill_catalog_contains_only_discovered_metadata_and_refreshes() {
         let dir = tempfile::tempdir().unwrap();

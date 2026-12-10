@@ -2,6 +2,21 @@
 
 A small, native Rust coding-agent prototype: **`libhabibi` owns the agent loop; `habibi` is its full-screen terminal frontend.** No external JavaScript runtime, Habibi daemon, or provider-agent subprocess (Ollama runs as a separate server). Optional code mode embeds QuickJS; explicitly configured MCP servers may run as child processes. Without MCP connections, a best-effort background GitHub release check is the only idle network activity; it never contacts model providers.
 
+## What’s new in v0.9.1: rich Markdown and inline previews
+
+Tables now use aligned columns, borders and wrapped cells, with labeled records on
+narrow terminals. Local Markdown images and completed `html-render` blocks appear
+as inline thumbnails in terminals supporting Kitty graphics. **Click a thumbnail**
+to enlarge it; **Esc** returns to the transcript. **`/preview`** remains available
+for keyboard-only browsing.
+Toggle Preview/Source with **Tab**, select blocks with **Left/Right**, and copy source
+with **c**. HTML capture uses a separate Chromium profile with sanitization and a
+restrictive content policy; no scripts or remote assets are enabled. Images are
+workspace-local. Rich previews do not modify model history.
+
+The TUI supplies concise formatting examples to the model. See
+[rich output](docs/rich-output.md) for syntax, controls, dependencies, limits and tests.
+
 ## What's new in v0.9.0: MCP subscriptions
 
 MCP now supports the `2026-07-28` discovery and `subscriptions/listen` lifecycle,

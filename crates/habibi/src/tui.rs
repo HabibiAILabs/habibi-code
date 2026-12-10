@@ -52,6 +52,8 @@ impl Screen {
 }
 impl Drop for Screen {
     fn drop(&mut self) {
+        let _ = crate::rich::clear_graphics();
+        let _ = crate::rich::clear_inline();
         let _ = disable_raw_mode();
         let _ = execute!(
             io::stdout(),
@@ -478,6 +480,9 @@ struct View {
     markdown_groups: VecDeque<Option<u64>>,
     markdown_group: u64,
     in_markdown: bool,
+    rich_panel: Option<crate::rich::Panel>,
+    inline: crate::rich::Inline,
+    rich_workspace: std::path::PathBuf,
     bytes: usize,
     input: String,
     skills: Vec<(String, String)>,
@@ -807,8 +812,8 @@ impl View {
         }
         self.append(text);
     }
-    fn format_transcript(&self, width: u16) -> Vec<Line<'static>> {
-        let mut output = Vec::new();
+    fn open_rich(&mut self, workspace: &std::path::Path) {
+        let mut entries = Vec::new();
         let mut index = 0;
         while index < self.lines.len() {
             if let Some(group) = self.markdown_groups[index] {
@@ -818,13 +823,60 @@ impl View {
                     source.push('\n');
                     index += 1;
                 }
-                output.extend(crate::markdown::render(&source, width as usize));
+                entries.extend(crate::rich::discover(&source));
+            } else {
+                index += 1;
+            }
+        }
+        self.rich_panel = crate::rich::Panel::new(entries, workspace.into());
+        if self.rich_panel.is_none() {
+            self.message(
+                "No completed html-render blocks or Markdown images in the visible transcript.",
+            );
+        }
+    }
+    fn format_transcript(&self, width: u16) -> Vec<Line<'static>> {
+        self.transcript_layout(width).0
+    }
+    fn transcript_layout(
+        &self,
+        width: u16,
+    ) -> (Vec<Line<'static>>, Vec<(usize, crate::rich::Content)>) {
+        let mut output = Vec::new();
+        let mut images = Vec::new();
+        let mut index = 0;
+        while index < self.lines.len() {
+            if let Some(group) = self.markdown_groups[index] {
+                let mut source = String::new();
+                while index < self.lines.len() && self.markdown_groups[index] == Some(group) {
+                    source.push_str(&self.lines[index]);
+                    source.push('\n');
+                    index += 1;
+                }
+                let mut end = 0;
+                for (range, content) in crate::rich::discover_ranges(&source) {
+                    if range.start < end {
+                        continue;
+                    }
+                    output.extend(crate::markdown::render(
+                        &source[end..range.start],
+                        width as usize,
+                    ));
+                    output.push(Line::raw("[Image / HTML · click to enlarge]"));
+                    let row = Paragraph::new(output.clone())
+                        .wrap(Wrap { trim: false })
+                        .line_count(width);
+                    images.push((row, content));
+                    output.extend((0..crate::rich::THUMB_ROWS).map(|_| Line::raw("")));
+                    end = range.end;
+                }
+                output.extend(crate::markdown::render(&source[end..], width as usize));
             } else {
                 output.push(transcript_line(&self.lines[index]));
                 index += 1;
             }
         }
-        output
+        (output, images)
     }
     fn message(&mut self, text: &str) {
         self.in_markdown = false;
@@ -991,7 +1043,7 @@ impl View {
                 Constraint::Length(2),
             ])
             .split(area);
-            let text = self.format_transcript(sections[0].width.saturating_sub(2).max(1));
+            let (text, images) = self.transcript_layout(sections[0].width.saturating_sub(2).max(1));
             let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
             let inner_width = sections[0].width.saturating_sub(2);
             self.transcript_width = inner_width;
@@ -1001,16 +1053,31 @@ impl View {
                 .saturating_sub(height)
                 .min(u16::MAX as usize) as u16;
             self.scroll = self.scroll.min(bottom);
+            let offset = bottom.saturating_sub(self.scroll) as usize;
+            let unobscured = self.rich_panel.is_none() && self.dialog.is_none() && self.mcp_manager.is_none()
+                && self.inspector.is_none() && self.resume_picker.is_none() && self.secret_panel.is_none() && self.details.is_none();
+            let placements = if unobscured && inner_width > 0 {
+                images.into_iter().filter_map(|(row, content)| {
+                    let start = row.max(offset);
+                    let end = (row + crate::rich::THUMB_ROWS as usize).min(offset + height);
+                    (end > start).then(|| (content, Rect {
+                        x: sections[0].x + 1, y: sections[0].y + 1 + (start - offset) as u16,
+                        width: inner_width, height: (end - start) as u16,
+                    }, (start - row) as u16))
+                }).collect()
+            } else { Vec::new() };
+            self.inline.layout(placements, &self.rich_workspace);
             frame.render_widget(
                 paragraph
                     .scroll((bottom.saturating_sub(self.scroll), 0))
                     .block(
                         Block::default()
                             .borders(Borders::ALL)
-                            .title(self.title.as_str()),
+                            .title(self.title.clone()),
                     ),
                 sections[0],
             );
+            self.inline.draw(frame);
             let selected = self.completion_index.min(suggestions.len().saturating_sub(1));
             let start = selected.saturating_sub(suggestion_rows.saturating_sub(1));
             frame.render_widget(Paragraph::new(suggestions.iter().enumerate().skip(start).take(suggestion_rows).map(|(i, entry)| {
@@ -1037,7 +1104,7 @@ impl View {
                     })),
                 sections[3],
             );
-            if self.dialog.is_none() && self.mcp_manager.is_none() && self.inspector.is_none() && self.resume_picker.is_none() && self.details.is_none() && sections[2].width > 2 && sections[2].height > 2 {
+            if self.rich_panel.is_none() && self.dialog.is_none() && self.mcp_manager.is_none() && self.inspector.is_none() && self.resume_picker.is_none() && self.details.is_none() && sections[2].width > 2 && sections[2].height > 2 {
                 frame.set_cursor_position((
                     sections[2].x + 1 + cursor_col as u16,
                     sections[2].y + 1 + cursor_row.saturating_sub(input_scroll) as u16,
@@ -1060,6 +1127,7 @@ impl View {
                 inspector.draw(frame);
             }
             if let Some(picker) = &mut self.resume_picker { picker.draw(frame); }
+            if let Some(panel) = &mut self.rich_panel { panel.draw(frame); }
             if let Some(panel) = &self.secret_panel { panel.draw(frame); }
         })?;
         Ok(())
@@ -1090,12 +1158,13 @@ pub async fn run(
 }
 
 async fn run_session(
-    session: Session,
+    mut session: Session,
     path: PathBuf,
     auth: &libhabibi::auth::AuthStore,
     mut control: crate::control::Control,
     program_resume: &mut crate::program_resume::Reporter<io::Stdout>,
 ) -> Result<Option<ResumeTarget>> {
+    session.set_output_instructions(crate::rich::INSTRUCTIONS)?;
     let vault = session.secrets();
     let mut private_requests = vault.attach_ui();
     struct ClearSecrets(libhabibi::secure::Vault);
@@ -1118,6 +1187,9 @@ async fn run_session(
         markdown_groups: VecDeque::new(),
         markdown_group: 0,
         in_markdown: false,
+        rich_panel: None,
+        inline: crate::rich::Inline::default(),
+        rich_workspace: std::path::PathBuf::new(),
         bytes: 0,
         input: String::new(),
         skills: Vec::new(),
@@ -1330,7 +1402,20 @@ async fn run_session(
                         interrupted = false;
                         view.status="Ready · Enter submit · Ctrl-C quit".into();dirty=true;
                     }
-                    if dirty {view.draw(&mut terminal)?;dirty=false;}
+                    dirty |= view.inline.poll().await;
+                    if let Some(panel) = &mut view.rich_panel { dirty |= panel.poll().await; }
+                    if dirty {
+                        view.rich_workspace = current_config.workspace.clone();
+                        view.draw(&mut terminal)?;
+                        view.inline.graphics()?;
+                        if view.secret_panel.is_none() {
+                            if let Some(panel) = &mut view.rich_panel { panel.graphics()?; }
+                        } else {
+                            crate::rich::clear_graphics()?;
+                            if let Some(panel) = &mut view.rich_panel { panel.invalidate_graphics(); }
+                        }
+                        dirty=false;
+                    }
                 }
                 update = async { update_check.as_mut().unwrap().await }, if update_check.is_some() => {
                     view.update_available = update.ok().flatten(); update_check = None; dirty = true;
@@ -1358,6 +1443,14 @@ async fn run_session(
                     match input? {
                         TerminalEvent::Resize(..)=>dirty=true,
                         TerminalEvent::Mouse(mouse) => {
+                            if view.secret_panel.is_none() && let Some(panel) = &mut view.rich_panel {
+                                panel.mouse(mouse); dirty = true; continue;
+                            }
+                            if matches!(mouse.kind, MouseEventKind::Down(event::MouseButton::Left))
+                                && let Some(content) = view.inline.hit(mouse.column, mouse.row) {
+                                view.rich_panel = crate::rich::Panel::new(vec![content], current_config.workspace.clone());
+                                dirty = true; continue;
+                            }
                             match mouse.kind {
                                 MouseEventKind::ScrollUp if view.resume_picker.is_some() => view.resume_picker.as_mut().unwrap().step(false),
                                 MouseEventKind::ScrollDown if view.resume_picker.is_some() => view.resume_picker.as_mut().unwrap().step(true),
@@ -1373,6 +1466,7 @@ async fn run_session(
                         }
                         TerminalEvent::Paste(text)=>{
                             if let Some(panel) = &mut view.secret_panel { panel.paste(&text); dirty = true; continue; }
+                            if view.rich_panel.is_some() { continue; }
                             view.reset_completion();
                             program_status.acknowledge();
                             if view.inspector.is_some() || view.resume_picker.is_some() { continue; }
@@ -1389,6 +1483,10 @@ async fn run_session(
                         TerminalEvent::Key(key) if key.kind!=KeyEventKind::Release=>{
                             if let Some(panel) = &mut view.secret_panel {
                                 if panel.key(key) { view.secret_panel = None; }
+                                dirty = true; continue;
+                            }
+                            if let Some(panel) = &mut view.rich_panel {
+                                if panel.key(key) { view.rich_panel = None; crate::rich::clear_graphics()?; }
                                 dirty = true; continue;
                             }
                             program_status.acknowledge();
@@ -1544,6 +1642,7 @@ async fn run_session(
                                             Ok(manager) => view.mcp_manager = Some(manager),
                                             Err(error) => view.message(&format!("Cannot open MCP manager: {error:#}")),
                                         },
+                                        "/preview" => view.open_rich(&current_config.workspace),
                                         "/inspect" => {
                                             view.inspector = Some(crate::inspect::Inspector::from_snapshot(view.inspection.0.clone(), &view.inspection.1));
                                            if job.is_some() { view.message("Inspector: latest context-boundary snapshot; the agent continues running. Close and reopen to refresh."); }
@@ -1565,8 +1664,8 @@ async fn run_session(
                                                 view.message(&format!("Bundled {provider} subscription models (account availability varies):\n{}\n/model: Ctrl-N/P selects a model, or type any model ID; Enter saves it.", provider.models().join("\n")));
                                             }
                                         }
-                                        "/help"=>view.message("/secret: private secret browser, show NAME, clear [NAME] · /resume: browse sessions for this folder · /mcp: add/configure/disable/remove MCP servers · /inspect: context and tool-call inspector · /compact: summarize context · /models: list models · /model: choose or edit model ID · /settings: model, limits, status bar, tool permissions · /update: upgrade instructions · /quit: exit\nEnter: submit/steer · Alt-Enter: follow-up · Ctrl-Enter/Ctrl-J: newline\n↑/↓: select suggestion · Tab: complete command or skill · /skill:name [request]: invoke a skill · PgUp/PgDn or mouse wheel: scroll · Shift-drag: terminal selection · Ctrl-U: clear input · Ctrl-A/E: line start/end · Alt-B/F: word left/right · Ctrl-W: delete word · Ctrl-K: delete to line end · Up/Down: prompt history (when completion is closed) · F2: inspect approval\nCommands work during execution; settings apply after the run. /compact and /quit require idle. Ctrl-C clears a nonempty prompt first; otherwise cancels or quits. Esc cancels; completed edits are not undone.\nAsk mode: Ctrl-Y allows once, Ctrl-N denies (or y/n in F2 inspector). YOLO auto-approves all tools. Neither mode is a sandbox.\nLogin: subscriptions use habibi login codex|claude outside the TUI. Ollama needs no login.\nResume: /resume opens the folder-scoped session picker; CLI: habibi --resume <path>."),
-                                        command if command.starts_with('/') => view.message("Unknown command. Available: /secret, /resume, /mcp, /inspect, /compact, /models, /model, /settings, /update, /help, /quit, /exit."),
+                                        "/help"=>view.message("Click inline images/HTML to enlarge; /preview: browse previews; Tab toggles source; arrows select; c copies source; Esc closes · /secret: private secret browser, show NAME, clear [NAME] · /resume: browse sessions for this folder · /mcp: add/configure/disable/remove MCP servers · /inspect: context and tool-call inspector · /compact: summarize context · /models: list models · /model: choose or edit model ID · /settings: model, limits, status bar, tool permissions · /update: upgrade instructions · /quit: exit\nEnter: submit/steer · Alt-Enter: follow-up · Ctrl-Enter/Ctrl-J: newline\n↑/↓: select suggestion · Tab: complete command or skill · /skill:name [request]: invoke a skill · PgUp/PgDn or mouse wheel: scroll · Shift-drag: terminal selection · Ctrl-U: clear input · Ctrl-A/E: line start/end · Alt-B/F: word left/right · Ctrl-W: delete word · Ctrl-K: delete to line end · Up/Down: prompt history (when completion is closed) · F2: inspect approval\nCommands work during execution; settings apply after the run. /compact and /quit require idle. Ctrl-C clears a nonempty prompt first; otherwise cancels or quits. Esc cancels; completed edits are not undone.\nAsk mode: Ctrl-Y allows once, Ctrl-N denies (or y/n in F2 inspector). YOLO auto-approves all tools. Neither mode is a sandbox.\nLogin: subscriptions use habibi login codex|claude outside the TUI. Ollama needs no login.\nResume: /resume opens the folder-scoped session picker; CLI: habibi --resume <path>."),
+                                        command if command.starts_with('/') => view.message("Unknown command. Available: /preview, /secret, /resume, /mcp, /inspect, /compact, /models, /model, /settings, /update, /help, /quit, /exit."),
                                         _=>{
                                             view.scroll=0;view.message(&format!("You\n{prompt}"));
                                             let running=session.take().context("Session unavailable")?;
@@ -1685,6 +1784,7 @@ const SLASH_COMMANDS: &[&str] = &[
     "/quit",
     "/exit",
     "/resume",
+    "/preview",
 ];
 
 #[derive(Debug)]
@@ -1711,6 +1811,7 @@ fn slash_matches(input: &str, skills: &[(String, String)]) -> Vec<Suggestion> {
         "Quit",
         "Quit",
         "Browse sessions for this folder",
+        "Browse HTML and image previews",
     ];
     let mut matches: Vec<_> = SLASH_COMMANDS
         .iter()
@@ -2242,6 +2343,9 @@ mod tests {
             markdown_groups: VecDeque::new(),
             markdown_group: 0,
             in_markdown: false,
+            rich_panel: None,
+            inline: crate::rich::Inline::default(),
+            rich_workspace: std::path::PathBuf::new(),
             bytes: 0,
             input: String::new(),
             skills: Vec::new(),
@@ -2422,6 +2526,57 @@ mod tests {
         assert!(text.contains("fresh response"));
         assert!(!text.contains("**fresh response**"));
         assert_eq!(view.lines.len(), view.markdown_groups.len());
+    }
+
+    #[test]
+    fn inline_layout_preserves_text_and_reserves_thumbnail_rows() {
+        let mut view = test_view();
+        view.message("You\n![not rendered](private.png)");
+        view.assistant_text(
+            "Before ![sample](sample.png) after\n\n```html-render\n<div>Card</div>\n```\nTail",
+        );
+        let (lines, images) = view.transcript_layout(60);
+        assert_eq!(images.len(), 2);
+        let text = lines
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Before"));
+        assert!(text.contains("after"));
+        assert!(text.contains("Tail"));
+        assert!(text.contains("![not rendered](private.png)"));
+        assert!(!text.contains("<div>Card"));
+        for (row, _) in images {
+            assert!(
+                lines[row..row + crate::rich::THUMB_ROWS as usize]
+                    .iter()
+                    .all(|l| l.to_string().is_empty())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_hitboxes_stay_inside_transcript_and_hide_under_dialogs() {
+        use ratatui::backend::TestBackend;
+        let mut view = test_view();
+        view.assistant_text("![sample](sample.png)\nTail");
+        for (width, height) in [(80, 24), (40, 12), (12, 8), (1, 1)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            view.draw(&mut terminal).unwrap();
+            for y in 0..height {
+                for x in 0..width {
+                    if view.inline.hit(x, y).is_some() {
+                        assert!(x > 0 && x < width - 1);
+                        assert!(y > 0 && y < height.saturating_sub(5));
+                    }
+                }
+            }
+        }
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        view.details = Some("Approval dialog".into());
+        view.draw(&mut terminal).unwrap();
+        assert!((0..24).all(|y| (0..80).all(|x| view.inline.hit(x, y).is_none())));
     }
 
     #[test]
