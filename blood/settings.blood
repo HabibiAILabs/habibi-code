@@ -50,21 +50,34 @@ struct Defaults {
     url: str = "http://127.0.0.1:11434"
     preferences: Preferences = Preferences {}
 }
-fn read_defaults(dir: str) -> Defaults needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
-    let path = "$dir/settings.json"
-    if !std.sys.Fs.exists(path)? { return Defaults {} }
+fn read_defaults(root: str) -> Defaults needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let path = "$root-blood/settings.json"
+    let legacy = !std.sys.Fs.exists(path)?
+    if legacy {
+        path = "$root/settings.json"
+        if !std.sys.Fs.exists(path)? { return Defaults {} }
+        let file = std.sys.Fs.lstat(path)?
+        let folder = std.sys.Fs.lstat(root)?
+        if file.kind != .File || folder.kind != .Dir || (file.mode & 63) != 0 || (folder.mode & 18) != 0 { return Defaults {} }
+    }
     let text = std.sys.Fs.read_regular_bounded_nofollow(path,65536)?.to_str()?
     let obj = std.json.Cursor.new(text)
+    let prefs = if obj.opt_field("preferences")? is .Some(p) { preferences(p)? } else { Preferences {} }
+    // v0.10.0 stored a model map and a nullable Ollama URL. Never import
+    // automatic tool approval, including when saving the first model change.
+    if legacy { prefs.yolo = false }
+    let models = if legacy { obj.opt_field("models")? ?? std.json.Cursor.new("{}") } else { obj }
+    let url_key = if legacy { "ollama_url" } else { "url" }
     Defaults {
-        provider: obj.str_or("provider","ollama")?, url: obj.str_or("url",Backend {}.url)?,
-        codex: obj.str_or("codex","")?, claude: obj.str_or("claude","")?, ollama: obj.str_or("ollama","")?,
-        preferences: if obj.opt_field("preferences")? is .Some(p) { preferences(p)? } else { Preferences {} },
+        provider: obj.opt_str("provider")? ?? "ollama", url: obj.opt_str(url_key)? ?? Backend {}.url,
+        codex: models.str_or("codex","")?, claude: models.str_or("claude","")?, ollama: models.str_or("ollama","")?,
+        preferences: prefs,
     }
 }
 layer LocalSettings: SettingsStore needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Random } {
     fn select(opt: Options, mut prefs: Preferences) -> ModelTarget fails { ProviderError } {
         try {
-            let saved = if opt.listing && opt.provider != "ollama" { Defaults {} } else { read_defaults("${config_home()?}-blood")? }
+            let saved = if opt.listing && opt.provider != "ollama" { Defaults {} } else { read_defaults(config_home()?)? }
             prefs = saved.preferences
             let provider = if !opt.provider.is_empty() { opt.provider.clone() }
                 else if !opt.url.is_empty() || opt.path.ends_with(".bloodlog") { "ollama" } else { saved.provider.clone() }
@@ -80,17 +93,19 @@ layer LocalSettings: SettingsStore needs { std.sys.Fs, std.sys.Env, std.os.Libc,
     }
     fn approved_default() -> bool {
         try {
-            let dir = "${config_home()?}-blood"
+            let root = config_home()?
+            let dir = "$root-blood"
             let file = std.sys.Fs.lstat("$dir/settings.json")?
             let folder = std.sys.Fs.lstat(dir)?
-            file.kind == .File && folder.kind == .Dir && (file.mode & 63) == 0 && (folder.mode & 18) == 0 && read_defaults(dir)?.preferences.yolo
+            file.kind == .File && folder.kind == .Dir && (file.mode & 63) == 0 && (folder.mode & 18) == 0 && read_defaults(root)?.preferences.yolo
         } catch { InvalidArguments { .. } | std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => false }
     }
     fn remember(target: ModelTarget, change: str, prefs: Preferences) fails { ProviderError } {
         try {
-            let dir = "${config_home()?}-blood"
+            let root = config_home()?
+            let dir = "$root-blood"
             private_folder(dir)?
-            let saved = read_defaults(dir)?
+            let saved = read_defaults(root)?
             if change == "/settings" { saved.preferences = prefs }
             else if !change.starts_with("/model ") && !preference(mut saved.preferences,change.split(" ")) { return }
             saved.provider = target.backend.provider.clone()

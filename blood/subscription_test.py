@@ -1,6 +1,6 @@
 import tempfile,os,pty,subprocess,termios,select
 from pathlib import Path
-from test_paths import habibi as exe
+from test_paths import assert_restored, terminal_state, habibi as exe
 with tempfile.TemporaryDirectory() as d:
     fake=Path(d,'codex');fake.write_text(r'''#!/usr/bin/env python3
 import json,sys,time
@@ -25,7 +25,7 @@ for line in sys.stdin:
         event('turn/completed',turn=dict(id=turn,status='interrupted'))
     if m=='turn/steer':event('turn/completed',turn=dict(id=turn,status='completed'))
 ''');fake.chmod(0o700)
-    m,s=pty.openpty();initial=termios.tcgetattr(s)
+    m,s=pty.openpty();initial=terminal_state(s)
     proc=subprocess.Popen([exe,'--provider','codex-app'],cwd=d,env=dict(os.environ,PATH=d+':'+os.environ['PATH']),stdin=s,stdout=s,stderr=s)
     def until(token=b'\x1b[?2004h'):
         buf=b''
@@ -40,6 +40,7 @@ for line in sys.stdin:
             os.write(m,b'\x14');assert b'Steer active' in until();os.write(m,msg+b'\r')
             if msg==b'reject':until(b'Steering rejected')
         assert b'Steering accepted' in until()
-        os.write(m,b'/quit\r');assert proc.wait(3)==0 and termios.tcgetattr(s)==initial
+        os.write(m,b'/quit\r');assert proc.wait(3)==0
+        assert_restored(s, initial)
         print('ChatGPT mock: split frames, stale turn, stop, retry, steering and terminal restoration passed')
     finally:proc.kill();proc.wait();os.close(m);os.close(s)

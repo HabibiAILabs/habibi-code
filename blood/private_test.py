@@ -11,7 +11,7 @@ import termios
 import threading
 
 
-from test_paths import habibi as exe
+from test_paths import assert_restored, terminal_state, habibi as exe
 seen = []
 marker = "fixture-never-log-界"
 
@@ -59,7 +59,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
     assert "Stored names: TOKEN" in proc.stdout and "No secrets stored" in proc.stdout
     assert marker not in proc.stdout + proc.stderr
     master, slave = pty.openpty()
-    initial = termios.tcgetattr(slave)
+    initial = terminal_state(slave)
     child = subprocess.Popen([*args, "--session", "entry.jsonl"], env=env, cwd=root,
                              stdin=slave, stdout=slave, stderr=slave)
 
@@ -81,7 +81,8 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
         os.write(master, b"/secret list\r")
         assert b"Stored names: TOKEN" in until(ready)
         os.write(master, b"/quit\r")
-        assert child.wait(3) == 0 and termios.tcgetattr(slave) == initial
+        assert child.wait(3) == 0
+        assert_restored(slave, initial)
     finally:
         child.kill()
         child.wait()

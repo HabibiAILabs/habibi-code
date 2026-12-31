@@ -9,18 +9,9 @@ elif command -v shasum >/dev/null 2>&1; then hash_command=shasum
 else fail 'sha256sum or shasum is required'; fi
 
 case "$(uname -s)" in
-    Linux) platform=unknown-linux-musl ;;
+    Linux) platform=unknown-linux-gnu ;;
     Darwin) platform=apple-darwin ;;
     *) fail 'supported systems: Linux and macOS' ;;
-esac
-case "${HABIBI_VARIANT:-rust}" in
-    rust) binary=habibi ;;
-    blood)
-        [ "$platform" = unknown-linux-musl ] || fail 'Habibi Blood requires Linux'
-        binary=habibi-blood
-        platform=unknown-linux-gnu
-        ;;
-    *) fail 'HABIBI_VARIANT must be rust or blood' ;;
 esac
 case "$(uname -m)" in
     x86_64|amd64) arch=x86_64 ;;
@@ -34,7 +25,33 @@ if [ -z "$version" ]; then
     url=$(fetch -I -o /dev/null -w '%{url_effective}' "$repo/releases/latest") || fail 'cannot find the latest release'
     version=${url##*/}
 fi
-printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || fail 'HABIBI_VERSION must be a stable tag such as v0.1.0'
+case "$version" in *[!v0-9.]*) fail 'Invalid release tag' ;; esac
+printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || fail 'HABIBI_VERSION must be a stable tag such as v0.11.0'
+binary=habibi
+login=chatgpt
+case "$version" in
+    v0.[0-9].*|v0.10.*)
+        # Pinned legacy releases and the transition before v0.11.0 goes live.
+        case "${HABIBI_VARIANT:-rust}" in
+            rust)
+                if [ "$platform" = unknown-linux-gnu ]; then platform=unknown-linux-musl; fi
+                login=codex ;;
+            blood)
+                [ "$platform" = unknown-linux-gnu ] && [ "$version" = v0.10.0 ] || fail 'The separate Blood build was published for Linux in v0.10.0'
+                binary=habibi-blood ;;
+            *) fail 'Unknown legacy variant' ;;
+        esac ;;
+    *)
+        case "${HABIBI_VARIANT:-blood}" in
+            blood) ;;
+            rust) fail 'Use HABIBI_VERSION=v0.10.0 for the last Rust release' ;;
+            *) fail 'Unknown variant' ;;
+        esac
+        if [ "$platform" = apple-darwin ] && [ "$arch" = x86_64 ]; then
+            [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ] || fail 'macOS requires Apple Silicon. Intel Macs can pin HABIBI_VERSION=v0.10.0.'
+            arch=aarch64
+        fi ;;
+esac
 archive="$binary-$version-$arch-$platform.tar.gz"
 base="$repo/releases/download/$version"
 install_dir=${HABIBI_INSTALL_DIR:-${HOME:?HOME is required}/.local/bin}
@@ -59,15 +76,11 @@ mkdir -p "$install_dir" || fail 'cannot create install directory'
 staged=$(mktemp "$install_dir/.$binary.XXXXXX") || fail 'cannot stage installation'
 cat "$work/$binary" > "$staged"
 chmod 755 "$staged"
-if [ "$binary" = habibi-blood ]; then
-    [ "$("$staged" --version)" = "$binary ${version#v}" ] || fail 'Cannot run Habibi Blood. Check glibc, libcurl.so.4 and libcrypto.so.3, or build from source.'
+if [ "$login" = chatgpt ]; then
+    [ "$("$staged" --version)" = "$binary ${version#v}" ] || fail 'Cannot run this release. Check Linux glibc, libcurl.so.4 and libcrypto.so.3 or macOS 15+ on Apple Silicon. Existing installation unchanged.'
 fi
 mv -f "$staged" "$install_dir/$binary"
 staged=
 printf 'Installed %s/%s (%s).\n' "$install_dir" "$binary" "$version"
 case ":${PATH:-}:" in *":$install_dir:"*) ;; *) printf 'Add to your shell profile: export PATH="%s:$PATH"\n' "$install_dir" ;; esac
-if [ "$binary" = habibi-blood ]; then
-    printf 'Next: habibi-blood login chatgpt   # then: habibi-blood --provider chatgpt\n'
-else
-    printf 'Next: habibi login codex   # or: habibi login claude\n'
-fi
+printf 'Next: %s login %s   # then: %s --provider %s\n' "$binary" "$login" "$binary" "$login"

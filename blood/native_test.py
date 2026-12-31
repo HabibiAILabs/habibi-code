@@ -21,7 +21,7 @@ import time
 from urllib.parse import parse_qs, urlparse, urlencode
 
 
-from test_paths import habibi as binary
+from test_paths import assert_restored, terminal_state, habibi as binary
 hosts = ["auth.openai.com", "api.openai.com", "platform.claude.com", "api.anthropic.com"]
 requests = []
 tokens = []
@@ -306,7 +306,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
 
     def private_callback():
         master, slave = pty.openpty()
-        initial = termios.tcgetattr(slave)
+        initial = terminal_state(slave)
         p = subprocess.Popen([binary, "login", "chatgpt"], cwd=tmp, env=env, stdin=slave, stdout=slave, stderr=slave)
         try:
             output = terminal_until(master, b"Esc cancels.")
@@ -318,7 +318,8 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
             assert not termios.tcgetattr(slave)[3] & termios.ECHO
             os.write(master, callback.encode() + b"\r")
             terminal_until(master, b"ChatGPT plan enabled")
-            assert p.wait(3) == 0 and termios.tcgetattr(slave) == initial
+            assert p.wait(3) == 0
+            assert_restored(slave, initial)
             assert tokens[-1]["code"] == "pasted-code"
         finally:
             p.kill()
@@ -341,10 +342,11 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
             terminal_until(master, b"ChatGPT plan / a-plan")
             os.write(master, b"test\r")
             output = terminal_until(master, b"hello ")
-            if b"Ready" not in output.split(b"hello ")[-1]:
-                terminal_until(master, b"Ready")
+            if b"\x1b[?2004h" not in output.split(b"hello ")[-1]:
+                terminal_until(master, b"\x1b[?2004h")
             assert requests[-1]["model"] == "a-plan"
             os.write(master, b"/quit\r")
+            terminal_until(master, b"\x1b[?1049l")
             assert p.wait(3) == 0
         finally:
             p.kill()

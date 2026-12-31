@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import termios
 import threading
+import time
 
 from test_paths import habibi as exe
 token = "test-only-terminal-token"
@@ -46,12 +47,15 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
     p = subprocess.Popen(args, cwd=tmp, env=env, stdin=slave, stdout=slave, stderr=slave)
     ready = b"\x1b[?2004h"
     all_output = bytearray()
+    pending = bytearray()
 
     def until(marker):
-        data = b""
-        while marker not in data:
-            assert select.select([master], [], [], 4)[0], data[-500:]
-            data += os.read(master, 65536)
+        while marker not in pending:
+            assert select.select([master], [], [], 4)[0], pending[-500:]
+            pending.extend(os.read(master, 65536))
+        end = pending.index(marker) + len(marker)
+        data = bytes(pending[:end])
+        del pending[:end]
         all_output.extend(data)
         return data
 
@@ -67,6 +71,15 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
                 s.settimeout(5)
                 s.connect(path)
                 s.sendall(json.dumps(dict(id=1, method=method, params=params)).encode() + b"\n")
+                # Drain repaint bytes while the agent processes the socket.
+                # Darwin's PTY buffer can hold less than a full frame.
+                deadline = time.monotonic() + 5
+                while True:
+                    readable = select.select([master, s], [], [], max(0, deadline - time.monotonic()))[0]
+                    assert readable, (method, all_output[-500:])
+                    if s in readable:
+                        break
+                    pending.extend(os.read(master, 65536))
                 return json.loads(s.makefile("rb").readline())["result"]
 
         assert not rpc("status")["busy"]

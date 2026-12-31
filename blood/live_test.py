@@ -1,6 +1,6 @@
 import http.server,threading,os,pty,termios,json,select,subprocess,tempfile,time
 from pathlib import Path
-from test_paths import assert_exited, habibi as exe
+from test_paths import assert_exited, assert_restored, terminal_state, habibi as exe
 requests=[];release=threading.Event()
 class Provider(http.server.BaseHTTPRequestHandler):
     def log_message(self,*a):pass
@@ -16,7 +16,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(dict(message=msg,done=True)).encode()+b'\n')
 with tempfile.TemporaryDirectory() as d,http.server.ThreadingHTTPServer(('127.0.0.1',0),Provider) as server:
     threading.Thread(target=server.serve_forever,daemon=True).start()
-    m,s=pty.openpty();initial=termios.tcgetattr(s)
+    m,s=pty.openpty();initial=terminal_state(s)
     p=subprocess.Popen([exe,'--ollama-url',f'http://127.0.0.1:{server.server_port}','--yolo','--session','check.bloodlog'],cwd=d,stdin=s,stdout=s,stderr=s)
     def until(token=b'\x1b[?2004h'):
         data=b''
@@ -39,6 +39,7 @@ with tempfile.TemporaryDirectory() as d,http.server.ThreadingHTTPServer(('127.0.
         assert requests[-1][-1]==dict(role='user',content='focus on tests'),requests[-1]
         os.write(m,b'/settings\r');assert b'Turns: 7' in until()
         log=Path(d,'check.bloodlog').read_text();assert 'focus on tests' in log and 'cancel' not in log and 'shell' not in log,log
-        os.write(m,b'/quit\r');assert p.wait(3)==0 and termios.tcgetattr(s)==initial
+        os.write(m,b'/quit\r');assert p.wait(3)==0
+        assert_restored(s, initial)
         print('PTY stop stream, abort shell, journal rollback, steering and tty restoration passed')
     finally:p.kill();p.wait();os.close(m);os.close(s)

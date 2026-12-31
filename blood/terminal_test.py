@@ -1,6 +1,6 @@
 import tempfile, pty, subprocess, select, os, termios, time
 from pathlib import Path
-from test_paths import habibi as exe
+from test_paths import assert_restored, terminal_state, habibi as exe
 with tempfile.TemporaryDirectory() as root:
     fake=Path(root,'codex')
     fake.write_text('''#!/usr/bin/env python3
@@ -19,7 +19,7 @@ for line in sys.stdin:
         event('thread/tokenUsage/updated',tokenUsage={'last':{'totalTokens':123}})
     if m in ('turn/start','thread/compact/start'):event('turn/completed',turn={'status':'completed'})
 ''');fake.chmod(0o700)
-    m,s=pty.openpty();initial=termios.tcgetattr(s)
+    m,s=pty.openpty();initial=terminal_state(s)
     p=subprocess.Popen([exe,'--provider','codex-app'],stdin=s,stdout=s,stderr=s,env=dict(os.environ,PATH=root+':'+os.environ['PATH']),cwd=root)
     def until(token):
         data=b'';end=time.monotonic()+4
@@ -44,7 +44,7 @@ for line in sys.stdin:
         os.write(m,b'one\ntwo\033[13;5uthree\r');until(ready)
         os.write(m,b'discard\x03');until(ready)
         os.write(m,b'\x03');assert p.wait(3)==0
-        assert termios.tcgetattr(s)==initial
+        assert_restored(s, initial)
         assert Path(root,'inputs').read_text().splitlines()==['"abc"','"abc"','"a\\nb"', '"draft!"','"one\\ntwo\\nthree"']
         print('PTY editor, history, paste, tool events, Markdown, diff, usage, MCP status, compact, rollback, transcript, resize, draft restoration and termios passed (fixture)')
     finally:
