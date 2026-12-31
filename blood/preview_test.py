@@ -1,6 +1,6 @@
 import os, pty, tempfile, subprocess, select, base64, re, struct, zlib
 from pathlib import Path
-binary=Path(__file__).resolve().parent/'habibi-blood'
+from test_paths import habibi as binary
 def chunk(tag,data):return struct.pack('>I',len(data))+tag+data+struct.pack('>I',zlib.crc32(tag+data))
 with tempfile.TemporaryDirectory() as tmp:
     png=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',64,64,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(b''.join(b'\0'+os.urandom(192) for _ in range(64))))+chunk(b'IEND',b'')

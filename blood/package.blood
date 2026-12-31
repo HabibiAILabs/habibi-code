@@ -1,14 +1,22 @@
 Package {
     name: "habibi_blood"
-    version: "0.10.0"
+    version: "0.11.0"
     entry: "habibi_blood.main"
     ffi: Ffi {
         symbols: ["chdir", "getpid", "hb_terminal_*", "hb_http_*", "hb_js_*", "hb_verify_rs256"]
         common: Link {
-            c_sources: ["curl_ffi.c", "quickjs_ffi.c", "terminal_ffi.c", "oidc_ffi.c"]
+            c_sources: ["curl_ffi.c", "quickjs_ffi.c", "terminal_ffi.c"]
             include_dirs: [".deps"]
             lib_dirs: [".deps"]
-            libs: ["curl", "crypto", "habibi_js", "m"]
+            libs: ["curl", "habibi_js", "m"]
+        }
+        linux: Link {
+            c_sources: ["oidc_ffi.c"]
+            libs: ["crypto"]
+        }
+        macos: Link {
+            c_sources: ["oidc_macos.c"]
+            frameworks: ["Security", "CoreFoundation"]
         }
     }
 }

@@ -1,8 +1,7 @@
 from pathlib import Path
 import tempfile, os, json, subprocess, socket, threading, select, http.server,stat
 base=Path(__file__).resolve().parent
-from test_paths import rust
-blood=base/'habibi-blood'
+from test_paths import clients, habibi as blood
 import time
 commands={'hold-shell':'(touch running; sleep 1; touch survived) & wait',
           'fail-shell':'printf out; printf err >&2; exit 7',
@@ -107,7 +106,7 @@ with tempfile.TemporaryDirectory() as t, http.server.ThreadingHTTPServer(('127.0
         finally:
             for g in gates.values():g.set()
             p.kill();p.wait()
-    for exe in (rust,blood):
+    for exe in reversed(clients):
         gates={k:threading.Event() for k in ('first','abort')}
         print(exe.name);run(exe,initial,'first')
     assert requests[0][0]['content']==requests[-1][0]['content']

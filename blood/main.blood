@@ -79,18 +79,18 @@ fn parse_options(args: Vec<str>) -> Options fails { InvalidArguments } {
     } else if opt.writable { fail InvalidArguments {} }
     opt
 }
-fn app_version() -> str { "0.10.0" }
+fn app_version() -> str { "0.11.0" }
 fn help() -> str {
-    let text = "Habibi Blood ${app_version()}"
+    let text = "Habibi ${app_version()} · Blood"
     text.push(r#"
-  habibi-blood login chatgpt [PROFILE] [--consent]
-  habibi-blood accounts chatgpt | logout chatgpt [PROFILE]
-  habibi-blood login|logout claude
-  habibi-blood models [ollama|chatgpt|claude]
+  habibi login chatgpt [PROFILE] [--consent]
+  habibi accounts chatgpt | logout chatgpt [PROFILE]
+  habibi login|logout claude
+  habibi models [ollama|chatgpt|claude]
   chatgpt uses your ChatGPT plan with permission. Aliases: openai, codex.
-  habibi-blood mcp list | add NAME JSON | remove|enable|disable|logout NAME
-  habibi-blood mcp login NAME [--client-id ID] [--scope SCOPE] [--callback-port PORT]
-  habibi-blood [--provider ollama|chatgpt|claude] [--cwd DIR] [--model NAME]
+  habibi mcp list | add NAME JSON | remove|enable|disable|logout NAME
+  habibi mcp login NAME [--client-id ID] [--scope SCOPE] [--callback-port PORT]
+  habibi [--provider ollama|chatgpt|claude] [--cwd DIR] [--model NAME]
     [--ollama-url URL] [--agents] [--context FILE] [--skill NAME] [--skill-dir DIR]
     [--no-sticky-skills] [--no-codemode] [--no-mcp | --mcp-stdio ABSOLUTE_EXECUTABLE]
     [--session NEW.jsonl | --resume FILE.jsonl | --ephemeral] [-p PROMPT] [--rpc] [--yolo]
@@ -113,7 +113,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sy
     } {
         try { TerminalReports.initialize()?; start()?; 0 } catch {
             ProviderError { message } => { std.sys.Stdio.eprintln(message); 1 },
-            InvalidArguments { .. } => { std.sys.Stdio.eprintln("Invalid arguments, configuration or session. See habibi-blood --help."); 2 },
+            InvalidArguments { .. } => { std.sys.Stdio.eprintln("Invalid arguments, configuration or session. See habibi --help."); 2 },
             CodexError { stage } => { std.sys.Stdio.eprintln("Legacy Codex app server: $stage"); 1 },
             std.os.Errno { code } => { std.sys.Stdio.eprintln("Operating system error $code"); 1 },
             std.sys.IoError { .. } => { std.sys.Stdio.eprintln("I/O error. Check paths and permissions."); 1 },
@@ -126,7 +126,7 @@ fn start() needs { Ai, ModelPicker, Accounts, RunEvents, ToolHost, CodeMode, Mcp
     fails { CodexError, std.sys.IoError, std.Malformed, std.json.Bad, InvalidArguments, ProviderError, std.os.Errno } {
     let args = std.os.args()
     if !args.is_empty() && (args[0] == "--help" || args[0] == "-h") { std.sys.Stdio.write_out(help())?; return }
-    if !args.is_empty() && (args[0] == "--version" || args[0] == "-V") { std.sys.Stdio.write_out("habibi-blood ${app_version()}\n")?; return }
+    if !args.is_empty() && (args[0] == "--version" || args[0] == "-V") { std.sys.Stdio.write_out("habibi ${app_version()}\n")?; return }
     if !args.is_empty() && args[0] == "mcp" {
         if args.len() < 2 || (args[1] != "login" && args[1] != "logout") {
             std.sys.Stdio.write_out("${McpSettings.manage(args)?}\n")?

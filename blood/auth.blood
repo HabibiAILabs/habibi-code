@@ -16,7 +16,7 @@ layer LocalAccounts: Accounts needs { ChatGPTPlan, Http, std.sys.Clock, std.os.L
     }
     fn authenticate(provider: str, action: str, profile: str, consent: bool) fails { ProviderError } {
         if provider == "codex" { ChatGPTPlan.manage(action,profile,consent)?; return }
-        if provider != "claude" || !profile.is_empty() || consent || action == "accounts" { fail ProviderError { message: "Unsupported login option. See habibi-blood --help." } }
+        if provider != "claude" || !profile.is_empty() || consent || action == "accounts" { fail ProviderError { message: "Unsupported login option. See habibi --help." } }
         try { claude_login("${config_home()?}/auth",action == "logout")? } catch {
             ProviderError { message } => { fail ProviderError { message } },
             _ => { fail ProviderError { message: "Authentication failed. Check callback port, input and private storage." } }
@@ -141,7 +141,7 @@ fn stored_credentials(dir: str, provider: str) -> Credentials needs { Http, std.
 }
 fn credentials(dir: str, provider: str) -> Credentials needs { Http, std.sys.Clock, std.os.Libc, std.sys.Random } fails { ProviderError } {
     try { stored_credentials(dir,provider)? } catch {
-        _ => { fail ProviderError { message: "Cannot load or refresh private credentials. Run habibi-blood login $provider." } }
+        _ => { fail ProviderError { message: "Cannot load or refresh private credentials. Run habibi login $provider." } }
     }
 }
 struct Callback {

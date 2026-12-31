@@ -42,7 +42,9 @@ fn load_image(path: str) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Fs 
     if png_header(bytes.view_of()) { return bytes }
     if bytes.len() < 12 || path.contains("[") || path.contains("]") || path.contains("%") || path.contains(":") { return std.bytes.Bytes.new() }
     let format = if path.ends_with(".jpg") || path.ends_with(".jpeg") { "jpeg" } else if path.ends_with(".webp") { "webp" } else if path.ends_with(".gif") { "gif" } else { return std.bytes.Bytes.new() }
-    let program = if std.sys.Fs.exists("/usr/bin/magick") ?? false { "/usr/bin/magick" } else { "/usr/bin/convert" }
+    let program = if std.os.macos() {
+        if std.sys.Fs.exists("/opt/homebrew/bin/magick") ?? false { "/opt/homebrew/bin/magick" } else { "/usr/local/bin/magick" }
+    } else if std.sys.Fs.exists("/usr/bin/magick") ?? false { "/usr/bin/magick" } else { "/usr/bin/convert" }
     let cmd = std.sys.command(program)
     for arg in ["-limit","memory","128MiB","-limit","disk","0","-limit","thread","2","$format:./$path[0]","-auto-orient","-thumbnail","1536x1536>","-strip","png:-"] { std.sys.arg(mut cmd,arg) }
     cmd.timeout_ns = 6000000000

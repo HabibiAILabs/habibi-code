@@ -2,12 +2,14 @@ namespace habibi_blood
 
 fn open_signin(link: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { return }
-    if std.sys.Env.var_non_empty("DISPLAY").is_none() && std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_none() { return }
+    if (std.sys.Env.var("HABIBI_NO_BROWSER") ?? "") == "1" { return }
+    if !std.os.macos() && std.sys.Env.var_non_empty("DISPLAY").is_none() && std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_none() { return }
     let opts = std.sys.SpawnOptions.piped()
     opts.stdin = .Null
     opts.stdout = .Null
     opts.stderr = .Null
-    let child = std.sys.spawn_io(std.sys.argv_command(["/usr/bin/xdg-open",link.clone()]),opts) ?? { return }
+    let opener = if std.os.macos() { "/usr/bin/open" } else { "/usr/bin/xdg-open" }
+    let child = std.sys.spawn_io(std.sys.argv_command([opener,link.clone()]),opts) ?? { return }
     let result = child.detach()
     match move result {
         .Ok(_) => (),

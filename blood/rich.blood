@@ -53,7 +53,10 @@ fn screenshot_html(source: str) -> str needs { std.os.Libc, std.sys.Process, std
     defer clean_preview(dir)
     let head = r#"<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><style>html{background:#181818;color:#eee;font:16px sans-serif}body{margin:16px;overflow:hidden}*{box-sizing:border-box}table{border-collapse:collapse}td,th{border:1px solid #666;padding:8px}</style><body>"#
     std.sys.Fs.write_atomic("$dir/index.html","$head${static_body(source)}</body>")?
-    let browser = if std.sys.Fs.exists("/usr/bin/google-chrome")? { "/usr/bin/google-chrome" } else { "/usr/bin/chromium" }
+    let browser = if std.os.macos() {
+        if std.sys.Fs.exists("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")? { "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" }
+        else { "/Applications/Chromium.app/Contents/MacOS/Chromium" }
+    } else if std.sys.Fs.exists("/usr/bin/google-chrome")? { "/usr/bin/google-chrome" } else { "/usr/bin/chromium" }
     let cmd = std.sys.command(browser)
     for arg in ["--headless","--disable-gpu","--hide-scrollbars","--no-first-run","--no-default-browser-check",
         "--disable-background-networking","--disable-extensions","--disable-sync","--disable-component-update",

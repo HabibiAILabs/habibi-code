@@ -1,3 +1,24 @@
+# Habibi v0.11.0
+
+**`habibi` is now built entirely from the Blood client.** The standard installer
+upgrades the existing command on Linux x86-64, Linux ARM64 and Apple Silicon
+macOS 15+. The separate `habibi-blood` download is retired.
+
+```sh
+curl -fsSL https://habibiailabs.github.io/habibi-code/install.sh | sh
+habibi login chatgpt
+habibi --provider chatgpt
+```
+
+- If you used the previous Rust Codex login, sign in once and allow **Use your ChatGPT plan**. Existing Blood ChatGPT profiles carry over. Claude login, MCP configuration and JSONL journals are preserved.
+- New sessions use `habibi/sessions`. `/resume` also looks in `habibi-blood/sessions`. The client keeps Blood preferences and OAuth grants separate from older Rust settings.
+- Linux builds use glibc, `libcurl.so.4` and `libcrypto.so.3` (Ubuntu 24.04 baseline). Apple Silicon builds use system libcurl and Security.framework and are not notarized.
+- Intel Macs and users of `libhabibi` can continue using the [v0.10.0 release](https://github.com/HabibiAILabs/habibi-code/releases/tag/v0.10.0) and its source. To pin that CLI, pass `HABIBI_VERSION=v0.10.0` to `sh`.
+
+See the [guide](https://github.com/HabibiAILabs/habibi-code/blob/v0.11.0/blood/README.md) for shortcuts, build instructions and migration notes.
+
+---
+
 # Habibi v0.10.0
 
 Habibi Blood joins the Rust client in this release. Install both side by side

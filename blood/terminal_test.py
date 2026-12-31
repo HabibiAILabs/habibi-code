@@ -1,6 +1,6 @@
 import tempfile, pty, subprocess, select, os, termios, time
 from pathlib import Path
-exe=Path(__file__).resolve().parent/'habibi-blood'
+from test_paths import habibi as exe
 with tempfile.TemporaryDirectory() as root:
     fake=Path(root,'codex')
     fake.write_text('''#!/usr/bin/env python3

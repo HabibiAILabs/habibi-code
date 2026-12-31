@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import threading
 
-exe = Path(__file__).resolve().parent / "habibi-blood"
+from test_paths import habibi as exe
 seen, headers = [], []
 schema = {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}
 

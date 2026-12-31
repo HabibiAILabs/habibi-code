@@ -9,7 +9,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-exe = Path(__file__).resolve().parent / "habibi-blood"
+from test_paths import habibi as exe
 release = threading.Event()
 seen = []
 
@@ -45,7 +45,7 @@ class Fixture(BaseHTTPRequestHandler):
 with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     env = dict(HOME=tmp, XDG_CONFIG_HOME=tmp+"/config", XDG_DATA_HOME=tmp+"/data",
-               PATH="/usr/bin:/bin", TERM="xterm-256color")
+               PATH=os.environ["PATH"], TERM="xterm-256color")
     args = [str(exe), "--ollama-url", f"http://127.0.0.1:{server.server_port}", "--model", "demo"]
     config = Path(tmp, "config/habibi/mcp.json")
     defaults = Path(tmp, "config/habibi-blood/settings.json")

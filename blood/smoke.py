@@ -1,7 +1,6 @@
 import http.server as http, json, threading, subprocess, tempfile
 from pathlib import Path
-from test_paths import magick
-binary=Path(__file__).resolve().parent/'habibi-blood'
+from test_paths import magick, habibi as binary
 seen=[]
 class Fixture(http.BaseHTTPRequestHandler):
     def log_message(self,*args): pass

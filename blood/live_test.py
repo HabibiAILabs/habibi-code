@@ -1,6 +1,6 @@
 import http.server,threading,os,pty,termios,json,select,subprocess,tempfile,time
 from pathlib import Path
-exe=Path(__file__).resolve().parent/'habibi-blood'
+from test_paths import assert_exited, habibi as exe
 requests=[];release=threading.Event()
 class Provider(http.server.BaseHTTPRequestHandler):
     def log_message(self,*a):pass
@@ -30,7 +30,7 @@ with tempfile.TemporaryDirectory() as d,http.server.ThreadingHTTPServer(('127.0.
         for _ in range(200):
             if started.exists() and started.stat().st_size:break
             time.sleep(.01)
-        pid=int(started.read_text());os.write(m,b'\x03');assert b'Stopped' in until();assert not Path(f'/proc/{pid}').exists()
+        pid=int(started.read_text());os.write(m,b'\x03');assert b'Stopped' in until();assert_exited(pid)
         os.write(m,b'adjust\r');until(b'working...')
         os.write(m,b'/inspect\r');assert b'last model request' in until(b'user: adjust')
         os.write(m,b'/settings turns 7\r');until(b'Queued for the end')

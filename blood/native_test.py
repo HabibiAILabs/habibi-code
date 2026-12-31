@@ -21,7 +21,7 @@ import time
 from urllib.parse import parse_qs, urlparse, urlencode
 
 
-binary = Path(__file__).resolve().parent / "habibi-blood"
+from test_paths import habibi as binary
 hosts = ["auth.openai.com", "api.openai.com", "platform.claude.com", "api.anthropic.com"]
 requests = []
 tokens = []
@@ -210,7 +210,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
                n=encoded(bytes.fromhex(n.strip().split("=")[1])), e="AQAB")
     tls.load_cert_chain(cert, key)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    env = dict(HOME=tmp, PATH="/nonexistent", SSL_CERT_FILE=str(cert),
+    env = dict(HOME=tmp, PATH="/nonexistent", SSL_CERT_FILE=str(cert), HABIBI_NO_BROWSER="1",
                HTTPS_PROXY=f"http://127.0.0.1:{server.server_port}")
     (root / "sample").write_text("first\nsecond\n")
 

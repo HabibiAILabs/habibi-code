@@ -3,6 +3,16 @@ import os
 from pathlib import Path
 import shutil
 
-repo = Path(__file__).resolve().parents[1]
-rust = Path(os.environ.get("HABIBI_RUST_BIN", repo / "target/release/habibi")).resolve()
+habibi = Path(__file__).resolve().parent / "habibi"
+rust = Path(os.environ["HABIBI_RUST_BIN"]).resolve() if os.environ.get("HABIBI_RUST_BIN") else None
+clients = [habibi, rust] if rust else [habibi]
+replay_pairs = [(rust, habibi), (habibi, rust)] if rust else [(habibi, habibi)]
 magick = shutil.which("magick") or "convert"
+
+
+def assert_exited(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return
+    raise AssertionError(f"Child process {pid} still exists")

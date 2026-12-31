@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [main]
+    branches: [main, blood-native]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -10,14 +10,98 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  platforms:
-    uses: ./.github/workflows/build.yml
-  msrv:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            host: linux-x86_64
+            sha256: d04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            host: linux-arm64
+            sha256: 6b64e1616218c160e4d42788cf559bff881f454b457e60e7df96f60ffa298870
+          - os: macos-15
+            target: aarch64-apple-darwin
+            host: macos-arm64
+            sha256: 6e9ab48ee402bbec2d22ac5fcf414ab01d2fe5faec5a52c6204df1d299245f5a
+    env:
+      BLOOD_CPU: generic
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      TARGET: ${{ matrix.target }}
+      HOMEBREW_NO_AUTO_UPDATE: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Check minimum supported Rust
+      - name: Install checksum-pinned Blood toolchain
+        env:
+          HOST: ${{ matrix.host }}
+          SHA256: ${{ matrix.sha256 }}
         run: |
-          rustup toolchain install 1.89.0 --profile minimal
-          cargo +1.89.0 check --locked --workspace --all-targets
+          toolchain="$RUNNER_TEMP/blood-toolchain"
+          mkdir "$toolchain"
+          archive="blood-0.0.21-$HOST.tar.gz"
+          curl -fLsS --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.21/$archive" -o "$RUNNER_TEMP/$archive"
+          echo "$SHA256  $RUNNER_TEMP/$archive" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$toolchain"
+          "$toolchain/blood" --version
+          echo "$toolchain" >> "$GITHUB_PATH"
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev libssl-dev imagemagick tmux
+      - name: Build and test Habibi
+        working-directory: blood
+        run: |
+          python3 quickjs.py
+          blood check --all-errors
+          blood test
+          blood lint
+          blood build --release -o habibi
+          version=$(awk -F '"' '/^    version:/ {print $2}' package.blood)
+          test "$(./habibi --version)" = "habibi $version"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Install macOS test dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install tmux imagemagick openssl@3
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+          echo "TMPDIR=/private/tmp" >> "$GITHUB_ENV"
+      - name: Fetch v0.10.0 for backward compatibility tests
+        if: matrix.host == 'linux-x86_64'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fLsS --retry 3 'https://github.com/HabibiAILabs/habibi-code/releases/download/v0.10.0/habibi-v0.10.0-x86_64-unknown-linux-musl.tar.gz' -o previous.tar.gz
+          echo '1af7ce143f4a1da99af75bce31c0ba3be0bc0e20db5dd952981a53a23b148e44  previous.tar.gz' | sha256sum -c -
+          tar -xzf previous.tar.gz habibi
+          echo "HABIBI_RUST_BIN=$RUNNER_TEMP/habibi" >> "$GITHUB_ENV"
+      - name: Exercise release binary
+        working-directory: blood
+        shell: bash
+        run: |
+          options=()
+          if [[ "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == ARM64 && ! -x /usr/bin/chromium && ! -x /usr/bin/google-chrome ]]; then
+            options+=(--no-browser)
+          fi
+          python3 check.py "${options[@]}"
+      - name: Check installer, publishing and documentation
+        run: |
+          python3 scripts/test_install.py
+          python3 scripts/test_release_artifacts.py
+          python3 scripts/test_site.py
+      - name: Package
+        run: |
+          mkdir dist
+          tar -czf "dist/habibi-v$VERSION-$TARGET.tar.gz" docs/pi-secure-LICENSE -C blood habibi README.md QuickJS-LICENSE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: habibi-${{ matrix.target }}
+          path: dist/habibi-*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30

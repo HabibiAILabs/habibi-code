@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import threading
 
-from test_paths import rust
+from test_paths import clients, habibi
 base = Path(__file__).resolve().parent
 seen = []
 scripts = {
@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
     threading.Thread(target=server.serve_forever, daemon=True).start()
     env = dict(PATH="/usr/bin:/bin", HOME=tmp, HABIBI_NO_UPDATE_CHECK="1")
     Path(tmp, "file").write_text("ok: child result in audit only")
-    args = [base / "habibi-blood", "--ollama-url", f"http://127.0.0.1:{server.server_port}"]
+    args = [habibi, "--ollama-url", f"http://127.0.0.1:{server.server_port}"]
     p = subprocess.Popen([*args, "--rpc", "-p", "inspect"], cwd=tmp, env=env, bufsize=0,
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     names = []
@@ -84,7 +84,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
     inspect = subprocess.run([args[0], "--resume", journal], cwd=tmp, env=env, check=True,
                              timeout=5, input="/inspect\n/quit\n", text=True, capture_output=True)
     assert "child result in audit only" in inspect.stdout
-    for binary in [args[0], rust]:
+    for binary in clients:
         subprocess.run([binary, "--resume", journal, "-p", "again"], cwd=tmp, env=env, check=True, timeout=6)
         assert "child result in audit only" not in str(seen[-1])
     for prompt in ["loop", "overflow", "missing"]:

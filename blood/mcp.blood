@@ -21,7 +21,7 @@ fn mcp_connect(server: ServerConfig, mut stream: RunStream, deadline: u64) -> Co
         client.version = "2025-11-25"
     }
     client.state = "initializing"
-    let intro = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"habibi-blood\",\"version\":\"${app_version()}\"}}"
+    let intro = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"habibi\",\"version\":\"${app_version()}\"}}"
     let result = mcp_exchange(mut client,mut stream,"initialize",intro,deadline)?
     let obj = std.json.Cursor.new(result)
     let version = obj.field("protocolVersion")?.as_str()?

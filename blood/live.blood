@@ -13,7 +13,7 @@ Ctrl-U clear · Ctrl-A/E line start/end · Alt-B/F word left/right · Ctrl-W del
 Ctrl-C clears a draft first, otherwise cancels or quits. Esc interrupts the run.
 Ctrl-Y allow once · Ctrl-N deny · F2 inspect arguments (y/n). Tools run unsandboxed.
 Settings apply after the run. /compact, /resume, /mcp and /quit require idle.
-Outside the TUI: habibi-blood login chatgpt · habibi-blood accounts chatgpt · habibi-blood login claude
+Outside the TUI: habibi login chatgpt · habibi accounts chatgpt · habibi login claude
 Manage ChatGPT plan usage: https://chatgpt.com/settings/usage"#
 }
 fn notice(mut e: Editor, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {

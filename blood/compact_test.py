@@ -1,8 +1,7 @@
 from pathlib import Path
 import tempfile,os,subprocess,threading,http.server,json
 root=Path(__file__).resolve().parent
-from test_paths import rust
-blood=root/'habibi-blood'
+from test_paths import clients, habibi as blood
 seen=[]
 started=threading.Event(); release=threading.Event()
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -25,7 +24,7 @@ with tempfile.TemporaryDirectory() as d,http.server.HTTPServer(('127.0.0.1',0),H
     output=run(blood,'--ollama-url',f'http://127.0.0.1:{server.server_port}','--session','log.jsonl',stdin='old'*200+'\n/model replacement\n/compact\n/compact\n/quit\n')
     assert 'History unchanged' in output and 'Context compacted' in output,output
     assert sum(json.loads(x)['record']=='compaction' for x in Path(d,'log.jsonl').read_text().splitlines())==1
-    for exe in (blood,rust):
+    for exe in clients:
         run(exe,'--resume','log.jsonl','-p','new')
         assert seen[-1]['model']=='replacement'
         assert 'summary' in seen[-1]['messages'][1]['content'] and 'oldold' not in str(seen[-1]['messages'])

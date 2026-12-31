@@ -7,15 +7,8 @@ from pathlib import Path
 import re
 import subprocess
 import tarfile
-import tomllib
 
-TARGETS = {
-    "habibi": (
-        "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl",
-        "x86_64-apple-darwin", "aarch64-apple-darwin",
-    ),
-    "habibi-blood": ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"),
-}
+TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin")
 
 
 def require(condition, message):
@@ -23,12 +16,10 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def validate_tag(tag, manifest, blood_manifest):
-    version = tomllib.loads(manifest)["workspace"]["package"]["version"]
-    require(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) and tag == f"v{version}",
-            "Stable release tag must match the workspace version")
-    require(re.findall(r'^\s*version:\s*"([^"]+)"\s*$', blood_manifest, re.M) == [version],
-            "Blood package version must match the workspace version")
+def validate_tag(tag, manifest):
+    versions = re.findall(r'^\s*version:\s*"([^"]+)"\s*$', manifest, re.M)
+    require(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) and versions == [tag[1:]],
+            "Stable release tag must match the Blood package version")
 
 
 def trusted_run(run, repo, sha, workflow_id):
@@ -46,7 +37,7 @@ def trusted_run(run, repo, sha, workflow_id):
 
 
 def artifact_ids(artifacts, sha):
-    expected = {f"{binary}-{target}" for binary, targets in TARGETS.items() for target in targets}
+    expected = {f"habibi-{target}" for target in TARGETS}
     selected = [a for a in artifacts if a["name"] in expected]
     require(len(selected) == len(expected) and {a["name"] for a in selected} == expected,
             "CI artifacts are missing or duplicated; rebuild CI for the tagged commit")
@@ -83,24 +74,21 @@ def select_run(repo, sha):
 
 
 def validate_archives(directory, tag):
-    expected = {f"{binary}-{tag}-{target}.tar.gz": binary
-                for binary, targets in TARGETS.items() for target in targets}
-    require({p.name for p in directory.iterdir()} == set(expected),
-            "Release directory must contain exactly the versioned Rust and Blood archives")
-    for name, binary in expected.items():
+    expected = {f"habibi-{tag}-{target}.tar.gz" for target in TARGETS}
+    require({p.name for p in directory.iterdir()} == expected,
+            "Release directory must contain exactly the three versioned Habibi archives")
+    for name in expected:
         path = directory / name
         require(path.is_file() and not path.is_symlink() and path.stat().st_size > 0,
                 "Invalid release archive")
         with tarfile.open(path, "r:gz") as archive:
             members = archive.getmembers()
-            files = {binary, "README.md", "docs/pi-secure-LICENSE"}
-            if binary == "habibi-blood":
-                files.add("QuickJS-LICENSE")
+            files = {"habibi", "README.md", "docs/pi-secure-LICENSE", "QuickJS-LICENSE"}
             require(len(members) == len(files) and {m.name for m in members} == files,
                     "Unexpected archive contents")
             require(all(m.isfile() and m.size > 0 for m in members),
                     "Archive contains empty files or non-regular entries")
-            require(archive.getmember(binary).mode & 0o111, "Binary is not executable")
+            require(archive.getmember("habibi").mode & 0o111, "Binary is not executable")
 
 
 def main():
@@ -109,10 +97,10 @@ def main():
     parser.add_argument("--tag", required=True)
     parser.add_argument("--directory", type=Path, default=Path("dist"))
     args = parser.parse_args()
-    validate_tag(args.tag, Path("Cargo.toml").read_text(), Path("blood/package.blood").read_text())
+    validate_tag(args.tag, Path("blood/package.blood").read_text())
     if args.mode == "verify":
         validate_archives(args.directory, args.tag)
-        print("Verified all Rust and Blood release archives")
+        print("Verified all three Habibi release archives")
         return
     repo = os.environ["GITHUB_REPOSITORY"]
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()

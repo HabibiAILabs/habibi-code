@@ -1,4 +1,4 @@
-"""Run the offline integration suite. Build habibi-blood first."""
+"""Run offline integration tests. Optionally compare with a prior Rust release."""
 from concurrent.futures import ThreadPoolExecutor
 import argparse
 import os
@@ -6,14 +6,15 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from test_paths import rust
+from test_paths import clients, rust
 
 root = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--no-browser", action="store_true", help="omit the Chromium screenshot suite on systems without Chrome or Chromium")
 args = parser.parse_args()
-if not rust.is_file():
-    sys.exit(f"Missing Rust reference binary at {rust}. Run cargo build --locked --release -p habibi or set HABIBI_RUST_BIN.")
+for binary in clients:
+    if not binary.is_file():
+        sys.exit(f"Missing executable: {binary}")
 tests = ["smoke.py", "compare.py", "interop.py", *sorted(p.name for p in root.glob("*_test.py"))]
 if args.no_browser:
     tests.remove("rich_test.py")
@@ -22,9 +23,9 @@ if args.no_browser:
 
 def run(test):
     with tempfile.TemporaryDirectory() as home:
-        env = dict(os.environ, HOME=home, HABIBI_RUST_BIN=str(rust), XDG_CONFIG_HOME=home + "/config",
+        env = dict(os.environ, HOME=home, HABIBI_RUST_BIN=str(rust or ""), XDG_CONFIG_HOME=home + "/config",
                    XDG_DATA_HOME=home + "/data", XDG_CACHE_HOME=home + "/cache",
-                   PATH="/usr/bin:/bin:" + os.environ["PATH"], HABIBI_NO_UPDATE_CHECK="1")
+                   HABIBI_NO_UPDATE_CHECK="1", HABIBI_NO_BROWSER="1")
         for name in ("OLLAMA_HOST", "OSC7577_TOKEN", "TMUX", "TMUX_PANE"):
             env.pop(name, None)
         try:

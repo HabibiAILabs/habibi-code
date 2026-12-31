@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import threading
 
-exe = Path(__file__).resolve().parent / "habibi-blood"
+from test_paths import assert_exited, habibi as exe
 started = threading.Event()
 release = threading.Event()
 requests = []
@@ -85,6 +85,6 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0),
 
     assert b"Stopped" in run("cancel", [], cancel)
     assert len(requests) == 2
-    assert not Path("/proc", str(int((home / "started").read_text()))).exists()
+    assert_exited(int((home / "started").read_text()))
     assert not list(home.rglob("*.jsonl"))
     print("Headless socket, steering, command-line restrictions, MCP cancellation and cleanup passed")

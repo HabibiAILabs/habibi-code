@@ -18,7 +18,7 @@ layer LocalMcpAuth: McpAuth needs { Http, McpSettings, std.sys.Env, std.sys.Fs, 
             let key = std.enc.hex_32(std.crypto.sha256(server.url))
             if !std.sys.Fs.exists("$dir/$key.json")? { return "" }
             mcp_access(dir,key,server.url)?
-        } catch { _ => { fail ProviderError { message: "MCP ${server.name}: private login unavailable. Run habibi-blood mcp login ${server.name}." } } }
+        } catch { _ => { fail ProviderError { message: "MCP ${server.name}: private login unavailable. Run habibi mcp login ${server.name}." } } }
     }
     fn manage(args: Vec<str>) fails { ProviderError } {
         try {

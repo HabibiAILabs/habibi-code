@@ -10,8 +10,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 here = Path(__file__).resolve().parent
-from test_paths import rust
-blood = here / "habibi-blood"
+from test_paths import habibi, rust
 
 
 class Model(BaseHTTPRequestHandler):
@@ -44,7 +43,7 @@ def run(exe):
         server.seen = []
         server.release = threading.Event()
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        env = dict(HOME=tmp, PATH="/bin:/usr/bin", TERM="xterm-256color",
+        env = dict(HOME=tmp, PATH=os.environ["PATH"], TERM="xterm-256color",
                    XDG_CONFIG_HOME=tmp+"/config", XDG_DATA_HOME=tmp+"/data", HABIBI_NO_UPDATE_CHECK="1")
 
         def tm(*args):
@@ -126,7 +125,8 @@ def run(exe):
             tm("kill-server")
 
 
-reference = run(rust)
-actual = run(blood)
-assert reference == actual, (reference, actual)
-print("Rust/Blood tmux: editing, completion, history, live queues, draft retention, F2, settings, model and exit agree")
+actual = run(habibi)
+if rust:
+    reference = run(rust)
+    assert reference == actual, (reference, actual)
+print("tmux: editing, completion, history, live queues, draft retention, F2, settings, model and exit passed")

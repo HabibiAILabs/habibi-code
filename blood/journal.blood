@@ -78,7 +78,7 @@ fn journal_path(session: str) -> str needs { std.sys.Env, std.os.Libc } fails { 
         root = "$home/.local/share"
     }
     if !root.starts_with("/") { fail InvalidArguments {} }
-    let dir = "$root/habibi-blood/sessions"
+    let dir = "$root/habibi/sessions"
     private_folder(dir)?
     "$dir/$session.jsonl"
 }

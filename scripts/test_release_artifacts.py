@@ -21,26 +21,24 @@ RUN = {
 ARTIFACTS = [
     {"id": i, "name": name, "expired": False, "size_in_bytes": 100,
      "workflow_run": {"head_sha": SHA}}
-    for i, name in enumerate((f"{binary}-{target}" for binary, targets in release.TARGETS.items()
-                              for target in targets), start=1)
+    for i, name in enumerate((f"habibi-{target}" for target in release.TARGETS), start=1)
 ]
 
 
 class ReleaseTests(unittest.TestCase):
     def test_tag_must_be_stable_and_match_manifest(self):
-        manifest = '[workspace.package]\nversion = "1.2.3"\n'
         blood = 'Package {\n    version: "1.2.3"\n}'
-        release.validate_tag("v1.2.3", manifest, blood)
+        release.validate_tag("v1.2.3", blood)
         with self.assertRaisesRegex(ValueError, "Blood package"):
-            release.validate_tag("v1.2.3", manifest, blood.replace("1.2.3", "1.2.4"))
+            release.validate_tag("v1.2.3", blood + '\nversion: "1.2.3"\n')
         for tag in ("v1.2.4", "v1.2.3-rc1", "1.2.3", "v1.2.3\n"):
             with self.subTest(tag=tag), self.assertRaises(ValueError):
-                release.validate_tag(tag, manifest, blood)
+                release.validate_tag(tag, blood)
 
     def test_checkout_versions_agree(self):
         root = Path(__file__).resolve().parents[1]
         tag = (root / "RELEASE_NOTES.md").read_text().splitlines()[0].removeprefix("# Habibi ")
-        release.validate_tag(tag, (root / "Cargo.toml").read_text(), (root / "blood/package.blood").read_text())
+        release.validate_tag(tag, (root / "blood/package.blood").read_text())
 
     def test_only_trusted_successful_exact_commit_main_runs(self):
         self.assertTrue(release.trusted_run(RUN, REPO, SHA, 20))
@@ -57,7 +55,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue(release.trusted_run({**RUN, "event": "workflow_dispatch"}, REPO, SHA, 20))
 
     def test_artifacts_must_be_complete_unexpired_and_commit_bound(self):
-        self.assertEqual(set(release.artifact_ids(ARTIFACTS, SHA).split(",")), {"1", "2", "3", "4", "5", "6"})
+        self.assertEqual(set(release.artifact_ids(ARTIFACTS, SHA).split(",")), {"1", "2", "3"})
         cases = [ARTIFACTS[:-1], ARTIFACTS + [ARTIFACTS[0]]]
         for key, value in (("expired", True), ("size_in_bytes", 0),
                            ("workflow_run", {"head_sha": "b" * 40})):
@@ -94,9 +92,7 @@ class ReleaseTests(unittest.TestCase):
 
             def write_archive(path, binary="habibi", bad_member=None):
                 with tarfile.open(path, "w:gz") as archive:
-                    names = [binary, "README.md", "docs/pi-secure-LICENSE"]
-                    if binary == "habibi-blood":
-                        names.append("QuickJS-LICENSE")
+                    names = [binary, "README.md", "docs/pi-secure-LICENSE", "QuickJS-LICENSE"]
                     for name in names:
                         info = tarfile.TarInfo(name)
                         info.mode = 0o755 if name == binary else 0o644
@@ -105,9 +101,8 @@ class ReleaseTests(unittest.TestCase):
                     if bad_member:
                         archive.addfile(tarfile.TarInfo(bad_member))
 
-            for binary, targets in release.TARGETS.items():
-                for target in targets:
-                    write_archive(root / f"{binary}-v1.2.3-{target}.tar.gz", binary)
+            for target in release.TARGETS:
+                write_archive(root / f"habibi-v1.2.3-{target}.tar.gz")
             release.validate_archives(root, "v1.2.3")
             with self.assertRaises(ValueError):
                 release.validate_archives(root, "v1.2.4")
@@ -115,18 +110,16 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 release.validate_archives(root, "v1.2.3")
             (root / "unexpected").unlink()
-            blood = next(root.glob("habibi-blood-*.tar.gz"))
-            write_archive(blood, "habibi")
+            archive = next(root.glob("habibi-v*.tar.gz"))
+            write_archive(archive, "habibi-blood")
             with self.assertRaises(ValueError):
                 release.validate_archives(root, "v1.2.3")
-            write_archive(blood, "habibi-blood")
-            archive = next(root.glob("habibi-v*.tar.gz"))
             write_archive(archive, bad_member="../../unexpected")
             with self.assertRaises(ValueError):
                 release.validate_archives(root, "v1.2.3")
             # Reject symlink entries even when their names look legitimate.
             with tarfile.open(archive, "w:gz") as tar:
-                for name in ("habibi", "README.md", "docs/pi-secure-LICENSE"):
+                for name in ("habibi", "README.md", "docs/pi-secure-LICENSE", "QuickJS-LICENSE"):
                     info = tarfile.TarInfo(name)
                     info.type = tarfile.SYMTYPE
                     info.linkname = "/etc/passwd"

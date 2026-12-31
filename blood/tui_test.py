@@ -1,6 +1,6 @@
 import subprocess,tempfile,time,json,threading,http.server,os
 from pathlib import Path
-exe=Path(__file__).resolve().parent/'habibi-blood'
+from test_paths import habibi as exe
 release=threading.Event()
 class Server(http.server.BaseHTTPRequestHandler):
     def log_message(self,*a):pass

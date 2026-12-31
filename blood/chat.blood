@@ -58,7 +58,7 @@ fn local_command(mut session: Session, journal: Journal, mut stream: RunStream, 
     } else if prompt == "/help" {
         notice(mut ed,help_text())?
     } else if prompt == "/update" {
-        notice(mut ed,"Habibi Blood ${app_version()} · https://github.com/HabibiAILabs/habibi-code/releases/latest\nInstall: curl -fsSL https://habibiailabs.github.io/habibi-code/install.sh | HABIBI_VARIANT=blood sh")?
+        notice(mut ed,"Habibi ${app_version()} · https://github.com/HabibiAILabs/habibi-code/releases/latest\nInstall: curl -fsSL https://habibiailabs.github.io/habibi-code/install.sh | sh")?
     } else if prompt == "/mcp" && ed.ui.enabled {
         try {
             let draft = McpSettings.draft()?
@@ -75,7 +75,7 @@ fn local_command(mut session: Session, journal: Journal, mut stream: RunStream, 
     } else if prompt.starts_with("/mcp ") {
         let args = prompt[1..prompt.len()].clone().split(" ")
         if args.len() < 2 || (args[1] != "list" && args[1] != "enable" && args[1] != "disable") {
-            notice(mut ed,"See /mcp. Use habibi-blood mcp on the command line to add, remove or authenticate servers.")?
+            notice(mut ed,"See /mcp. Use habibi mcp on the command line to add, remove or authenticate servers.")?
             return true
         }
         let message = try {

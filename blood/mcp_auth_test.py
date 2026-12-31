@@ -11,7 +11,7 @@ import threading
 from urllib.parse import urlparse, parse_qs
 from urllib.request import urlopen
 
-exe = Path(__file__).resolve().parent / "habibi-blood"
+from test_paths import habibi as exe
 tokens, requests = [], []
 
 

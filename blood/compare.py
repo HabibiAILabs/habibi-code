@@ -26,12 +26,15 @@ def capture(exe):
             return data,paths
         finally:
             p.kill();p.wait()
-from test_paths import rust
-ref,paths=capture(rust)
-actual,new=capture(here/'habibi-blood')
-print('ready path types: Rust',paths,'Blood',new)
-for a,b in zip(ref,actual):
-    if a!=b:print('difference',a,b)
-assert paths==new=={'journal':'str','socket':'str'}
-assert ref==actual
+from test_paths import habibi, rust
+actual,paths=capture(habibi)
+assert paths == {'journal':'str','socket':'str'}
+assert actual[0] == dict(event='ready',tools='ask',version=1)
+assert actual[1]['result'] == dict(busy=False,pending_approvals=[],queued=0,stopping=False)
+assert [r['error']['message'] for r in actual[2:9]] == [
+    'No active run to steer','params.text must be a string','Text must contain 1–524288 bytes',
+    'Unknown or expired approval','Missing call_id','allow must be boolean','Unknown method: bad']
+assert [r['result'] for r in actual[9:]] == [dict(accepted=True)] * 2
+if rust:
+    assert capture(rust)==(actual,paths)
 print('matched normalized ready and',len(cases),'idle RPC exchanges')

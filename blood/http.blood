@@ -25,7 +25,7 @@ fn start_http(url: str, body: str, headers: Vec<str>, timeout: i32) -> u64 needs
     }
 }
 fn token_post(url: str, body: str, mime: str, registration: bool = false) -> str needs { Http } fails { ProviderError, std.Malformed } {
-        let handle = start_http(url,body,["Content-Type: $mime","Accept: application/json","User-Agent: habibi-blood/${app_version()}"],30)?
+        let handle = start_http(url,body,["Content-Type: $mime","Accept: application/json","User-Agent: habibi/${app_version()}"],30)?
         defer Http.close(handle)
         let result = std.bytes.Bytes.new()
         let buf = std.bytes.Bytes.zeroed(65536)

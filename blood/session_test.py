@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-exe = Path(__file__).resolve().parent / "habibi-blood"
+from test_paths import habibi as exe
 with tempfile.TemporaryDirectory() as home:
     root = Path(home)
     env = dict(PATH="/usr/bin:/bin", HOME=home)

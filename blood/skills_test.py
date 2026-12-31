@@ -1,6 +1,6 @@
 import http.server,json,subprocess,tempfile,threading
 from pathlib import Path
-binary=Path(__file__).resolve().parent/'habibi-blood'
+from test_paths import habibi as binary
 requests=[]
 class Provider(http.server.BaseHTTPRequestHandler):
     def log_message(self,*a):pass

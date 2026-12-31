@@ -10,7 +10,7 @@ fn provider_headers(backend: Backend) -> Vec<str> needs { Accounts } fails { Pro
     headers.push("Accept: text/event-stream")
     headers.push("Authorization: Bearer $token")
     if backend.provider == "codex" {
-        headers.push("User-Agent: habibi-blood/${app_version()}")
+        headers.push("User-Agent: habibi/${app_version()}")
     } else {
         headers.push("anthropic-version: 2023-06-01")
         headers.push("anthropic-beta: claude-code-20250219,oauth-2025-04-20")
@@ -35,7 +35,7 @@ fn plan_failure(status: i32, code: str, param: str) -> str {
     } else if code == "subscription_sharing_unsupported_capability" {
         "This model, tool or parameter is unsupported for plan usage."
     } else if status == 401 || code == "subscription_sharing_invalid_user" {
-        "Check the active account and permissions with habibi-blood accounts chatgpt."
+        "Check the active account and permissions with habibi accounts chatgpt."
     } else if status == 403 { "Check workspace policy, region and plan permissions." }
     else { "Check connection, model and permission to use your plan." }
     let detail = if status > 0 { " HTTP $status" } else { "" }

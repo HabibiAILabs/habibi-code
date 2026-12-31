@@ -11,7 +11,7 @@ import termios
 import threading
 
 
-exe = Path(__file__).resolve().parent / "habibi-blood"
+from test_paths import habibi as exe
 seen = []
 marker = "fixture-never-log-界"
 

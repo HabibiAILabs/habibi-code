@@ -1,7 +1,6 @@
 import fcntl,termios,http.server,threading,tempfile,pty,select,subprocess,os,json,re,base64,struct
 from pathlib import Path
-from test_paths import magick
-binary=Path(__file__).resolve().parent/'habibi-blood'
+from test_paths import magick, habibi as binary
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self,*a):pass
     def do_POST(self):

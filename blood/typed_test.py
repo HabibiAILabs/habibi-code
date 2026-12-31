@@ -1,8 +1,7 @@
 from pathlib import Path
 import tempfile, os, json, subprocess, socket, threading, select, http.server,stat
 base=Path(__file__).resolve().parent
-from test_paths import rust
-blood=base/'habibi-blood'
+from test_paths import replay_pairs
 requests=[]
 args_read=dict(path='sample',offset=2,limit=2)
 class Provider(http.server.BaseHTTPRequestHandler):
@@ -45,7 +44,7 @@ with tempfile.TemporaryDirectory() as t, http.server.HTTPServer(('127.0.0.1',0),
             assert rpc('shutdown')['accepted'];assert p.wait(4)==0 and not path.exists()
             return journal,info['session_id']
         finally:p.kill();p.wait()
-    for first,second in [(rust,blood),(blood,rust)]:
+    for first,second in replay_pairs:
         path,session=run(first,initial,'first')
         after,other=run(second,['--resume',str(path)],'second')
         assert session==other

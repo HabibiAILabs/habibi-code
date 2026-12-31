@@ -1,4 +1,4 @@
-"""Run the Rust project's MCP protocol fixture directly against the Blood client."""
+"""Exercise live MCP notifications and subscriptions against local servers."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -7,7 +7,7 @@ import tempfile
 import threading
 
 root = Path(__file__).resolve().parent
-fixture = root.parent / "crates/libhabibi/src/mcp/fixture.py"
+fixture = root / "mcp_fixture.py"
 requests = []
 
 
@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0),
     threading.Thread(target=model.serve_forever, daemon=True).start()
     config = Path(tmp) / ".config/habibi/mcp.json"
     config.parent.mkdir(parents=True)
-    cmd = [root / "habibi-blood", "--ephemeral", "--yolo", "--ollama-url", f"http://127.0.0.1:{model.server_port}"]
+    cmd = [root / "habibi", "--ephemeral", "--yolo", "--ollama-url", f"http://127.0.0.1:{model.server_port}"]
 
     def run(server, text, all_events=False):
         requests.clear()

@@ -15,7 +15,7 @@ import tempfile
 import termios
 import threading
 
-exe = Path(__file__).resolve().parent / "habibi-blood"
+from test_paths import habibi as exe
 token = "test-only-terminal-token"
 seen = []
 
@@ -92,7 +92,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
         assert hashlib.sha256(f"{body}:{token}".encode()).hexdigest() == mac
         if ":argv=" in body:
             args = [base64.b64decode(v).decode() for v in body.split(":argv=")[1].split(",")]
-            assert args == ["habibi-blood", "--resume", str(journal)]
+            assert args == ["habibi", "--resume", str(journal.resolve())]
     for state in ["idle", "working", "blocked", "done"]:
         assert "7501;state=" + state in output
     print("Terminal metadata, SIGCONT refresh, socket control, approval and token isolation passed")

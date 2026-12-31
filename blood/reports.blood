@@ -102,7 +102,7 @@ fn signed_osc(token: str, body: str) -> str {
 fn write_resume(mut r: Reports) needs { TerminalSys, std.sys.Clock, std.sys.Stdio } {
     if r.token.is_empty() { return }
     let prefix = "pid=${TerminalSys.pid()}:time=${epoch()}"
-    let args = [std.enc.base64_str(arg,.Standard) for arg in ["habibi-blood","--resume",r.path.clone()]]
+    let args = [std.enc.base64_str(arg,.Standard) for arg in ["habibi","--resume",r.path.clone()]]
     let seq = signed_osc(r.token,"$prefix:argv=${std.text.join(args,",")}")
     if r.path.is_empty() || seq.len() > 2048 { seq = signed_osc(r.token,"$prefix:clear=1") }
     if (try std.sys.Stdio.write_out(seq)).is_err() { r.token = "" }
