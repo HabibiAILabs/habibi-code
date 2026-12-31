@@ -11,7 +11,7 @@ habibi --provider chatgpt
 ```
 
 - If you used the previous Rust Codex login, sign in once and allow **Use your ChatGPT plan**. Existing Blood ChatGPT profiles carry over. Claude login, MCP configuration and JSONL journals are preserved.
-- New sessions use `habibi/sessions`. `/resume` also looks in `habibi-blood/sessions`. The client keeps Blood preferences and OAuth grants separate from older Rust settings.
+- New sessions use `habibi/sessions`. `/resume` also looks in `habibi-blood/sessions`. Existing Blood settings take precedence. Otherwise, Habibi reads private Rust preferences, including provider, model choices and Ollama URL. Re-enable YOLO explicitly if you want automatic approvals. Reauthorize MCP OAuth servers previously connected through Rust.
 - Linux builds use glibc, `libcurl.so.4` and `libcrypto.so.3` (Ubuntu 24.04 baseline). Apple Silicon builds use system libcurl and Security.framework and are not notarized.
 - Intel Macs and users of `libhabibi` can continue using the [v0.10.0 release](https://github.com/HabibiAILabs/habibi-code/releases/tag/v0.10.0) and its source. To pin that CLI, pass `HABIBI_VERSION=v0.10.0` to `sh`.
 

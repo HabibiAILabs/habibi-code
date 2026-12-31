@@ -1,87 +1,94 @@
-# Habibi Blood 0.10.0
+# Habibi · terminal guide
 
-Habibi is a Linux terminal coding agent written in Blood. Ollama, ChatGPT and Claude
+Habibi is a terminal coding agent written in Blood. Ollama, ChatGPT and Claude
 share one agent loop, approval policy, tool host and journal format. The native
-providers run in the `habibi-blood` process. Ollama needs a running model server.
+providers run in the `habibi` process. Ollama needs a running model server.
 
-## Install on Linux
+## Install on Linux or Apple Silicon
 
 The [release archives](https://github.com/HabibiAILabs/habibi-code/releases/latest)
 support x86-64 and ARM64 Linux with glibc, `libcurl.so.4` and `libcrypto.so.3`
-(built on Ubuntu 24.04). The installer checks the archive checksum and installs
-`~/.local/bin/habibi-blood` alongside the Rust `habibi` command.
+(built on Ubuntu 24.04), and macOS 15+ on Apple Silicon. macOS builds use system
+libraries and are not notarized. The installer checks the archive checksum and
+tests the new executable before replacing `~/.local/bin/habibi`.
 
 ```sh
-curl -fsSL https://habibiailabs.github.io/habibi-code/install.sh | HABIBI_VARIANT=blood sh
-habibi-blood login chatgpt
-habibi-blood --provider chatgpt
+curl -fsSL https://habibiailabs.github.io/habibi-code/install.sh | sh
+habibi login chatgpt
+habibi --provider chatgpt
 ```
 
 Review the [installer](https://habibiailabs.github.io/habibi-code/install.sh)
-before running it. Repeat the install command to upgrade.
+before running it. Repeat the install command to upgrade. `HABIBI_INSTALL_DIR`
+selects an absolute destination. `HABIBI_VERSION=v0.10.0` pins the last Rust
+version, including Intel Mac support. If you previously installed the separate
+`habibi-blood`, use `habibi` from now on. Its existing ChatGPT profiles, MCP
+grants and preferences are picked up automatically.
 
 ## Build and run from source
 
 Use [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21),
-Python 3, a C compiler, `ar`, and development files for libcurl
-(7.85 or newer, with TLS) and OpenSSL (3 or newer). Run these commands in the
-repository root, in order:
+Python 3, Clang and `ar`. On Linux, install development files for libcurl
+(7.85 or newer, with TLS) and OpenSSL (3 or newer). On macOS, install the Xcode
+Command Line Tools. From the repository root:
 
 ```sh
 cd blood
 python3 quickjs.py
 blood check
 blood test
-blood build --release -o habibi-blood
-./habibi-blood --help
+BLOOD_CPU=generic blood build --release -o habibi
+./habibi --help
 ```
 
 `quickjs.py` builds the embedded QuickJS engine into `.deps/`. It uses a cached
 `rquickjs-sys-0.14.0.crate` if available, otherwise downloads that archive from
 crates.io. It checks the pinned SHA-256 before compiling the C sources. See
 `QuickJS-LICENSE`. Neither Rust nor a separate JavaScript runtime is required to
-build or run the agent. The executable links to system libcurl and libcrypto.
+build or run the agent. Signature verification uses libcrypto on Linux and
+Security.framework on macOS.
 
 ```sh
-./habibi-blood models ollama
-./habibi-blood --provider ollama --model qwen3:8b --cwd /path/to/project
-./habibi-blood --ephemeral --no-mcp -p 'Explain how to implement a ring buffer'
-./habibi-blood login chatgpt
-./habibi-blood models chatgpt
-./habibi-blood --provider chatgpt --session work.jsonl
-./habibi-blood --resume work.jsonl
-./habibi-blood login claude
-./habibi-blood --provider claude
+./habibi models ollama
+./habibi --provider ollama --model qwen3:8b --cwd /path/to/project
+./habibi --ephemeral --no-mcp -p 'Explain how to implement a ring buffer'
+./habibi login chatgpt
+./habibi models chatgpt
+./habibi --provider chatgpt --session work.jsonl
+./habibi --resume work.jsonl
+./habibi login claude
+./habibi --provider claude
 ```
 
 The initial default is Ollama at `http://127.0.0.1:11434`. Select a different
 server with `--ollama-url URL` or `OLLAMA_HOST` (include `http://` or `https://`).
 Use a trusted server: it receives the conversation, tool definitions and tool
 results. `models ollama` queries that server. `models claude` shows bundled IDs.
-Claude login still uses the Rust client's credentials under `$XDG_CONFIG_HOME/habibi/auth`.
-`logout claude` removes that local login for both clients. HTTPS uses libcurl
+Claude login reuses credentials under `$XDG_CONFIG_HOME/habibi/auth`.
+`logout claude` removes that local login. HTTPS uses libcurl
 certificate verification; an absolute `SSL_CERT_FILE` selects a custom CA bundle.
 
 ## Sign in with ChatGPT
 
-Run `./habibi-blood login chatgpt` outside the TUI. Habibi opens your system
-browser on supported Linux desktops and prints a link you can open manually.
+Run `habibi login chatgpt` outside the TUI. Habibi opens your system browser on
+macOS and supported Linux desktops and prints a link you can open manually.
+Set `HABIBI_NO_BROWSER=1` to open the link yourself.
 Choose the account and workspace you want, then allow **Use your ChatGPT plan**
 to run models. The browser returns to `127.0.0.1` on a temporary port. If the
 callback fails, paste the full callback URL only into the waiting terminal's
 private prompt. Esc cancels. Keep sign-in links and callbacks private.
 
-**Sign in once even if you previously used `login codex`.** Blood now registers
+**Sign in once if you used the Rust client's `login codex`.** Habibi registers
 itself using OpenAI's [open-source flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in).
 `openai` and `codex` are aliases for `chatgpt`. Existing journals retain the
 `codex` provider key. Blood leaves the old Rust and Codex logins untouched.
 
 | Command | Effect |
 | --- | --- |
-| `habibi-blood accounts chatgpt` | List profiles and plan permissions. `*` marks the active profile. |
-| `habibi-blood login chatgpt work` | Register a new profile named `work` or sign back in to that profile. |
-| `habibi-blood login chatgpt --consent` | Ask again for plan usage on the active profile after a decline. |
-| `habibi-blood logout chatgpt [PROFILE]` | Attempt remote revocation, then clear that profile's local tokens. |
+| `habibi accounts chatgpt` | List profiles and plan permissions. `*` marks the active profile. |
+| `habibi login chatgpt work` | Register a new profile named `work` or sign back in to that profile. |
+| `habibi login chatgpt --consent` | Ask again for plan usage on the active profile after a decline. |
+| `habibi logout chatgpt [PROFILE]` | Attempt remote revocation, then clear that profile's local tokens. |
 
 The initial profile is `default`. A successful sign-in selects the profile for
 new runs. Restart any open ChatGPT session after switching profiles. Blood stores
@@ -132,7 +139,7 @@ other external effects can remain.
 - `request_secret`, `capture_secret`, `secure_exec` and `show_secret` use a
   session-local memory store. `/secret list`, `/secret clear [NAME]` and
   `/secret show NAME` manage it. Reveal and clipboard copy require confirmation
-  in a local terminal. Copy uses `wl-copy` or `xclip`. Never paste credentials
+   in a local terminal. Copy uses `pbcopy`, `wl-copy` or `xclip`. Never paste credentials
   into chat or shell command text. Exact-value redaction covers `secure_exec`
   output, including overlaps. A command can still transform, save or transmit
   values. The store clears on session switch or process exit.
@@ -174,10 +181,11 @@ available as shortcuts for steering and follow-ups. `/quit` and `/exit` require 
   browsing secrets. Private reveal and input dialogs wait for local input.
 - `/image PATH` previews locally in a Kitty graphics terminal; `/send PATH`
   submits a PNG to the provider. JPEG, GIF and WebP conversion requires ImageMagick
-  `/usr/bin/magick` or `/usr/bin/convert`. `/preview` or a thumbnail click opens the viewer. Left/Right selects
+  in `/usr/bin` on Linux or Homebrew's `magick` on macOS. `/preview` or a thumbnail click opens the viewer. Left/Right selects
   a preview, Tab or s switches to source, c copies source, Esc or F4 closes. Markdown images
   and static `html-render` blocks can appear inline. HTML previews use a filtered
-  subset, restrictive CSP and `/usr/bin/google-chrome` or `/usr/bin/chromium` with a temporary profile.
+  subset, restrictive CSP and Chrome or Chromium with a temporary profile.
+  Install the browser in `/Applications` on macOS or `/usr/bin` on Linux.
 - `/models` lists models. `/model` opens a picker: Ctrl-N/P cycles models,
   Ctrl-D restores the provider default, Ctrl-U clears the field. Custom IDs work.
   `/settings` edits limits and preferences. Tab, Shift-Tab and Up/Down move
@@ -198,8 +206,9 @@ available as shortcuts for steering and follow-ups. `/quit` and `/exit` require 
   `--skill NAME` explicitly include workspace reference files.
 
 New native sessions get a private JSONL journal in
-`$XDG_DATA_HOME/habibi-blood/sessions` unless `--session NEW.jsonl` or
-`--ephemeral` is specified. `/resume` opens the workspace session picker. Type to
+`$XDG_DATA_HOME/habibi/sessions` unless `--session NEW.jsonl` or
+`--ephemeral` is specified. `/resume` searches this directory, the previous
+`habibi-blood/sessions` location and the current journal's folder. Type to
 filter, use Up/Down to select, PgUp/PgDn to read and Enter to switch. `/resume
 SEARCH` and `/resume NUMBER` also work in line mode. `--resume FILE.jsonl` restores
 the saved workspace, provider, model and settings. Only open trusted journals:
@@ -210,9 +219,12 @@ recover an incomplete trailing record.
 
 Model choices and explicit changes to status, MCP and code-mode preferences are
 saved under `$XDG_CONFIG_HOME/habibi-blood/settings.json` for new sessions.
+If absent, Habibi reads the old private `habibi/settings.json` for provider,
+models, Ollama URL and display/tool settings. You must enable YOLO again when
+moving from Rust. Saving changes leaves the old file intact.
 `--ephemeral` suppresses journaling and saving defaults. XDG paths default to
 `~/.config` and `~/.local/share`. Rex-compatible terminals can receive OSC 7501
-activity and signed OSC 7577 resume commands. Put `habibi-blood` on `PATH` for
+activity and signed OSC 7577 resume commands. Put `habibi` on `PATH` for
 resume. Use `HABIBI_NO_PROGRAM_STATUS=1` or `HABIBI_NO_PROGRAM_RESUME=1` to opt out.
 
 ## MCP
@@ -220,7 +232,7 @@ resume. Use `HABIBI_NO_PROGRAM_STATUS=1` or `HABIBI_NO_PROGRAM_RESUME=1` to opt 
 Habibi reads the shared user file `$XDG_CONFIG_HOME/habibi/mcp.json`. **Enabled
 servers can start automatically on the first prompt, before tool approval.**
 Review this file before use, or launch with `--no-mcp`. There is no repository
-configuration discovery. Changes to this shared file also affect the Rust client.
+configuration discovery.
 
 ```json
 {
@@ -250,11 +262,11 @@ stored under `$XDG_CONFIG_HOME/habibi-blood/mcp-auth`. `mcp logout NAME`
 removes the local grant.
 
 ```sh
-./habibi-blood mcp list
-./habibi-blood mcp add demo '{"command":"/absolute/path/to/server","args":["--stdio"]}'
-./habibi-blood mcp disable demo
-./habibi-blood mcp enable demo
-./habibi-blood mcp remove demo
+habibi mcp list
+habibi mcp add demo '{"command":"/absolute/path/to/server","args":["--stdio"]}'
+habibi mcp disable demo
+habibi mcp enable demo
+habibi mcp remove demo
 ```
 
 In the full-screen TUI, `/mcp` opens the manager. Use `n` to add, `e` to edit,
@@ -305,22 +317,21 @@ and `McpAuth` separate trusted configuration and credentials from transport.
 `ModelPicker` and `TerminalReports` handle
 host concerns. Linear owners close journals, streams, VMs and MCP connections.
 `agent_tests.blood` substitutes deterministic layers without network or filesystem
-access. Small C bridges handle libcurl, OpenSSL signature verification, QuickJS
-and Linux terminal facilities.
+access. Small C bridges handle libcurl, signature verification, QuickJS
+and platform terminal facilities.
 
 After building, run the following from `blood/`:
 
 ```sh
 blood lint
 blood test
-cargo build --manifest-path ../Cargo.toml --locked --release -p habibi
 python3 check.py
 ```
 
 The offline integration suite uses temporary homes, loopback providers, the
 `openssl` CLI, a TLS proxy, PTYs, tmux, Chrome or Chromium and ImageMagick.
-It compares against this checkout's `target/release/habibi` (override with
-`HABIBI_RUST_BIN`) and uses the MCP fixture from `crates/libhabibi`.
+Use Python 3.11+ and OpenSSL 3 for these tests. Set `HABIBI_RUST_BIN` to a
+trusted v0.10.0 executable for additional two-way compatibility checks.
 `python3 check.py --no-browser` omits the HTML screenshot suite on machines
 without a browser. No live provider accounts are needed.
 

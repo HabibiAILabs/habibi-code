@@ -50,6 +50,8 @@ jobs:
           python3 scripts/release_artifacts.py verify --tag "$TAG"
           (cd dist && sha256sum *.tar.gz > SHA256SUMS)
           cp scripts/install.sh dist/install.sh
+          awk '/^---$/ {exit} {print}' RELEASE_NOTES.md > "$RUNNER_TEMP/notes.md"
+          test "$(head -1 "$RUNNER_TEMP/notes.md")" = "# Habibi $TAG"
       - name: Publish complete release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -60,6 +62,6 @@ jobs:
             python3 -c 'import json; assert json.load(open("release.json"))["isDraft"], "Refusing to replace a published release"'
             gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$TAG" dist/* --draft --verify-tag --title "Habibi $TAG" --notes-file RELEASE_NOTES.md
+            gh release create "$TAG" dist/* --draft --verify-tag --title "Habibi $TAG" --notes-file "$RUNNER_TEMP/notes.md"
           fi
           gh release edit "$TAG" --draft=false --latest

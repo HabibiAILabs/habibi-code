@@ -1,67 +1,54 @@
-# Providers and bundled models (v0.3.0)
+# Providers
 
-Habibi keeps provider protocols in Rust and model choices bundled in the binary.
-There is **no hosted catalog, automatic catalog download, or API-billing fallback**.
-Custom model IDs are still accepted with `--model` or by typing in `/model`.
+## ChatGPT
 
-## Subscription snapshot
+```sh
+habibi login chatgpt
+habibi accounts chatgpt
+habibi models chatgpt
+habibi --provider chatgpt
+```
 
-Checked on **2026-11-11**:
+Sign in through OpenAI and allow **Use your ChatGPT plan**. If you declined,
+`habibi login chatgpt --consent` requests permission again. For another profile,
+run `habibi login chatgpt work`. A successful login selects that profile.
+Restart open sessions after switching. `habibi logout chatgpt work` attempts
+revocation and clears the profile's local tokens.
 
-- Codex source: [Pi's `openai-codex` provider definition](https://github.com/badlogic/pi-mono/blob/main/packages/ai/catalog/providers/openai-codex.ts).
-  This is explicitly a ChatGPT OAuth list, not OpenAI's separately billed API list.
-  Bundled choices: `gpt-6.1-sol` (default), `gpt-6.1-terra`, `gpt-6-astra`,
-  `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`.
-  Pi explicitly excludes `gpt-5.5` and `gpt-5.3-codex-spark` from this list because
-  its source reports rejection by the ChatGPT-account backend. Habibi does not
-  block typed IDs, so account-specific access can still be tried explicitly.
-- Claude sources: [official model overview](https://platform.claude.com/docs/en/about-claude/models/overview),
-  [Pi's Anthropic provider](https://github.com/badlogic/pi-mono/blob/main/packages/ai/catalog/providers/anthropic.ts),
-  and [models.dev](https://models.dev/api.json).
-  Bundled choices: `claude-sonnet-5-5` (default), `claude-opus-5-5`,
-  `claude-haiku-5-5`, `claude-fable-5-2`.
-  These are documented model IDs, not proof that every subscription or OAuth client
-  can access them. The direct Claude subscription adapter remains experimental.
+Habibi uses OpenAI's [Sign in with ChatGPT flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
+and the [Responses API](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference).
+Model availability comes from your account. Check [usage and limits](https://chatgpt.com/settings/usage).
+The old Rust Codex credentials are separate. `openai` and `codex` are accepted
+as aliases for `chatgpt`. The optional `codex-app` backend is for legacy
+`.bloodlog` threads and requires a signed-in Codex executable.
 
-Existing user defaults and resumed sessions keep their selected IDs. A new bundled
-default does not silently rewrite them. `habibi models` lists bundled choices without
-network or authentication. `/model` uses Ctrl-N/P to cycle choices; typing remains
-available. Provider changes require a new session to avoid replaying incompatible
-native conversation blocks.
+In an interactive terminal, Habibi opens the browser and prints a sign-in URL.
+Set `HABIBI_NO_BROWSER=1` to open it manually. If loopback redirection fails,
+paste the complete callback URL only into the waiting private prompt. Never
+share the URL, callback or token file.
 
-Live subscription authentication/inference was **not** exercised for this update.
-Before publishing, test the intended models with real accounts; do not interpret
-fixture tests or a catalog entry as account-access verification. Rejected requests
-never fall back to API-key billing.
+## Claude
+
+```sh
+habibi login claude
+habibi models claude
+habibi --provider claude
+```
+
+Claude subscription access is experimental and subject to provider terms.
+`models claude` shows bundled choices. Use `/model` to set a custom ID.
+Credentials are shared with earlier Habibi versions; `habibi logout claude`
+clears the local login.
 
 ## Ollama
 
-The native `/api/chat` adapter streams NDJSON, preserves assistant thinking and tool
-calls in native history, and submits tool results with `tool_name`. Agent journal
-IDs are generated locally because native Ollama does not require tool-call IDs.
-Responses must finish successfully before tools are executed; disconnects, malformed
-arguments, error events, and length-limited responses are rejected. Tool approval,
-context compaction, steering, and cancellation use the same engine as subscriptions.
-
-- Default URL: `http://127.0.0.1:11434`; default model: `qwen3:8b`.
-- `--ollama-url` overrides `OLLAMA_HOST` (full HTTP(S) URL), which overrides the saved
-  user URL. Resume uses the journaled URL regardless of environment changes.
-- `habibi models ollama`, `/models`, and `/model` explicitly query `/api/tags`.
-  The list is installed models, not a guarantee of tool support. No automatic pulls.
-- No OAuth files or subscription credentials are used. Authenticated Ollama servers
-  are not supported. URL credentials, queries, fragments, and redirects are rejected.
-- Requests send workspace content to the configured server. Use only a trusted host;
-  prefer HTTPS for remote servers outside a trusted local network.
-- Model discovery is bounded to 4 MiB; chat responses to 32 MiB; unterminated stream
-  frames to 8 MiB. Requests have timeouts and streamed chat has a 90-second idle limit.
-
-A live local read-tool round trip was tested with the already-installed `qwen3:8b`.
-Repeat explicitly (never part of the ordinary offline test suite):
-
 ```sh
-HABIBI_TEST_OLLAMA_MODEL=qwen3:8b \
-  cargo test -p libhabibi live_ollama_tool_loop -- --ignored --nocapture
+habibi models ollama
+habibi --provider ollama --model qwen3:8b
 ```
 
-The smoke test permits only `read` on its temporary fixture and denies other tools.
-It does not download models or read subscription credentials.
+Start Ollama and choose an installed model with tool support. This is the
+default provider for a fresh installation. The default URL is
+`http://127.0.0.1:11434`. Override it with `--ollama-url URL` or `OLLAMA_HOST`
+including the URL scheme. Only connect to a trusted server: it receives
+conversation history, tool definitions and results.

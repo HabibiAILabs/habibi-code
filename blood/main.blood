@@ -148,7 +148,7 @@ fn start() needs { Ai, ModelPicker, Accounts, RunEvents, ToolHost, CodeMode, Mcp
             else { fail InvalidArguments {} }
         }
         if args[0] == "login" {
-            if name == "claude" { std.sys.Stdio.eprintln("Experimental Claude login. Shares private credentials with Habibi Code.") }
+            if name == "claude" { std.sys.Stdio.eprintln("Experimental Claude login. Shares credentials with earlier Habibi versions.") }
             TerminalReports.status(.Login)
         }
         errdefer { TerminalReports.status(.Error) }

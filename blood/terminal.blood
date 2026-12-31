@@ -25,7 +25,7 @@ fn visible(s: str) -> str {
 fn banner(label: str, tty: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let name = visible(label)
     if tty { std.sys.Stdio.write_out("\n  \x1b[1;38;2;255;105;130m◆  habibi\x1b[0m  /  $name\n  \x1b[2mPgUp/PgDn scroll   /image PATH   /help   /quit\x1b[0m\n")? }
-    else { std.sys.Stdio.write_out("Habibi Blood · $name · /help\n")? }
+    else { std.sys.Stdio.write_out("Habibi · $name · /help\n")? }
 }
 fn cue(tty: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if tty { std.sys.Stdio.write_out("\n\x1b[1;38;2;90;219;198m  ❯ \x1b[0m")? }

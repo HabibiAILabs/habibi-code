@@ -69,6 +69,11 @@ jobs:
       - name: Install macOS test dependencies
         if: runner.os == 'macOS'
         run: |
+          otool -L blood/habibi
+          if otool -L blood/habibi | grep -E '/opt/homebrew/|/usr/local/'; then
+            echo 'Unexpected non-system library in release executable' >&2
+            exit 1
+          fi
           brew install tmux imagemagick openssl@3
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
           echo "TMPDIR=/private/tmp" >> "$GITHUB_ENV"
@@ -89,6 +94,11 @@ jobs:
             options+=(--no-browser)
           fi
           python3 check.py "${options[@]}"
+      - name: Check terminal startup and program resume
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/smoke.py
+          python3 scripts/test_program_resume.py
       - name: Check installer, publishing and documentation
         run: |
           python3 scripts/test_install.py
@@ -97,7 +107,7 @@ jobs:
       - name: Package
         run: |
           mkdir dist
-          tar -czf "dist/habibi-v$VERSION-$TARGET.tar.gz" docs/pi-secure-LICENSE -C blood habibi README.md QuickJS-LICENSE
+          COPYFILE_DISABLE=1 tar -czf "dist/habibi-v$VERSION-$TARGET.tar.gz" docs/pi-secure-LICENSE -C blood habibi README.md QuickJS-LICENSE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: habibi-${{ matrix.target }}

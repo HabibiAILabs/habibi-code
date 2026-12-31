@@ -74,10 +74,10 @@ def select_run(repo, sha):
 
 
 def validate_archives(directory, tag):
-    expected = {f"habibi-{tag}-{target}.tar.gz" for target in TARGETS}
-    require({p.name for p in directory.iterdir()} == expected,
+    expected = {f"habibi-{tag}-{target}.tar.gz": target for target in TARGETS}
+    require({p.name for p in directory.iterdir()} == set(expected),
             "Release directory must contain exactly the three versioned Habibi archives")
-    for name in expected:
+    for name, target in expected.items():
         path = directory / name
         require(path.is_file() and not path.is_symlink() and path.stat().st_size > 0,
                 "Invalid release archive")
@@ -89,6 +89,16 @@ def validate_archives(directory, tag):
             require(all(m.isfile() and m.size > 0 for m in members),
                     "Archive contains empty files or non-regular entries")
             require(archive.getmember("habibi").mode & 0o111, "Binary is not executable")
+            with archive.extractfile("habibi") as binary:
+                header = binary.read(20)
+            if target == "aarch64-apple-darwin":
+                # Mach-O 64-bit little-endian, CPU_TYPE_ARM64, MH_EXECUTE.
+                valid = header[:8] == bytes.fromhex("cffaedfe 0c000001") and header[12:16] == b"\x02\0\0\0"
+            else:
+                # ELF64 little-endian, EM_X86_64 or EM_AARCH64.
+                machine = 62 if target.startswith("x86_64") else 183
+                valid = header[:6] == b"\x7fELF\x02\x01" and header[18:20] == machine.to_bytes(2, "little")
+            require(valid, f"Executable format or architecture does not match {target}")
 
 
 def main():

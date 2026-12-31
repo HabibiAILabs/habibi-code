@@ -90,14 +90,22 @@ class ReleaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
 
-            def write_archive(path, binary="habibi", bad_member=None):
+            def write_archive(path, binary="habibi", bad_member=None, wrong_arch=False):
+                if "apple" in path.name:
+                    header = bytes.fromhex("cffaedfe 0c000001 00000000 02000000")
+                else:
+                    machine = 62 if "x86_64" in path.name else 183
+                    header = b"\x7fELF\x02\x01" + bytes(12) + bytes([machine, 0])
+                if wrong_arch:
+                    header = b"\x7fELF\x02\x01" + bytes(12) + bytes([3, 0])
                 with tarfile.open(path, "w:gz") as archive:
                     names = [binary, "README.md", "docs/pi-secure-LICENSE", "QuickJS-LICENSE"]
                     for name in names:
                         info = tarfile.TarInfo(name)
                         info.mode = 0o755 if name == binary else 0o644
-                        info.size = 3
-                        archive.addfile(info, io.BytesIO(b"abc"))
+                        data = header if name == binary else b"abc"
+                        info.size = len(data)
+                        archive.addfile(info, io.BytesIO(data))
                     if bad_member:
                         archive.addfile(tarfile.TarInfo(bad_member))
 
@@ -110,6 +118,11 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 release.validate_archives(root, "v1.2.3")
             (root / "unexpected").unlink()
+            for path in root.glob("habibi-v*.tar.gz"):
+                write_archive(path, wrong_arch=True)
+                with self.assertRaisesRegex(ValueError, "architecture"):
+                    release.validate_archives(root, "v1.2.3")
+                write_archive(path)
             archive = next(root.glob("habibi-v*.tar.gz"))
             write_archive(archive, "habibi-blood")
             with self.assertRaises(ValueError):

@@ -17,7 +17,7 @@ import tempfile
 import termios
 import time
 
-BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/habibi").resolve()
+BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else "blood/habibi").resolve()
 TOKEN = "test-only-resume-token-123456789"
 REPORT = re.compile(rb"\x1b\]7577;([^\x1b]+)\x1b\\")
 
@@ -113,7 +113,6 @@ with tempfile.TemporaryDirectory(prefix="habibi-resume-", dir="/tmp") as temp:
             resumed.wait(lambda: b"Prompt" in resumed.data and bool(reports(resumed.data)))
             assert reports(resumed.data)[0]["argv"] == expected
             plain = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", bytes(resumed.data))
-            # Ratatui skips blank cells using cursor movements on first paint.
             assert ("Workspace:" + str(workspace.resolve())).replace(" ", "").encode() in plain.replace(b" ", b"")
             resumed.close()
             assert reports(resumed.data)[-1].get("clear") == "1"

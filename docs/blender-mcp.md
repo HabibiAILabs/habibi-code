@@ -11,8 +11,7 @@ Habibi → MCP over stdio → blender-mcp → raw TCP → Blender Lab add-on
 The add-on listener is **not HTTP and not MCP**. A Habibi HTTP entry such as
 `http://127.0.0.1:9878` pointing directly at it can hang during initialization.
 Changing the URL path or guessing another port does not fix the protocol mismatch.
-Habibi times out initialization and offers adapter guidance; that hint is not a
-claim that it has detected Blender or identified the protocol from the port.
+Point Habibi at the adapter and configure the adapter with the bridge port.
 
 ## Install the official adapter
 
@@ -104,24 +103,12 @@ approve scene edits merely to test connectivity.
 
 ## Tests
 
-Hermetic diagnostics and existing MCP transport tests (no Blender required):
+From the repository root after building Habibi, run the local protocol tests:
 
 ```sh
-cargo test -p libhabibi mcp::tests
+python3 blood/mcp_test.py
+python3 blood/subscriptions_test.py
 ```
 
-Opt-in live test (executes trusted adapter code and a read-only Blender query):
-
-```sh
-HABIBI_TEST_BLENDER_ADAPTER=/absolute/path/to/blender-mcp \
-HABIBI_TEST_BLENDER_PORT=9878 \
-cargo test -p libhabibi official_blender_stdio_read_only -- --ignored --nocapture
-```
-
-The live test parses the documented stdio configuration, uses Habibi's launcher
-and initialization, discovers the official tool catalog, validates metadata, and
-calls `execute_blender_code` through Habibi's MCP tool wrapper. It does not use a
-model/provider or modify the scene. Verified with official adapter source
-`dbbf836ad4b1025f14a2b3b504c43903f39e0b04`, Python MCP SDK 1.30.0, installed Blender
-Lab add-on 1.0.3, and Blender **5.2.2 LTS**: read-only query returned 3 objects.
-The test is ignored by default so CI never connects to a user's Blender.
+The tests use isolated fixtures. To check the live adapter, use the read-only
+query above against a trusted Blender installation.
