@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import shutil
+import sys
 import termios
 
 habibi = Path(__file__).resolve().parent / "habibi"
@@ -12,14 +13,16 @@ magick = shutil.which("magick") or "convert"
 
 
 def terminal_state(slave):
-    # Some Darwin PTY defaults are normalized by the very first tcsetattr.
-    # Establish a reproducible baseline using the same kernel round trip.
-    termios.tcsetattr(slave, termios.TCSANOW, termios.tcgetattr(slave))
-    return termios.tcgetattr(slave)
+    state = termios.tcgetattr(slave)
+    if sys.platform == "darwin":
+        # XNU tty.c sets PENDIN when restoring ICANON until the next input.
+        # This is transient kernel state. Compare all user-configurable bits.
+        state[3] &= ~termios.PENDIN
+    return state
 
 
 def assert_restored(slave, initial):
-    after = termios.tcgetattr(slave)
+    after = terminal_state(slave)
     assert after == initial, (initial, after)
 
 
