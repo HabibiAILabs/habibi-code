@@ -22,14 +22,15 @@ with tempfile.TemporaryDirectory() as d,http.server.HTTPServer(('127.0.0.1',0),H
     def until(token):
         data=b''
         while token not in data:
-            assert select.select([m],[],[],12)[0],data[-120:]
+            assert select.select([m],[],[],20)[0],data[-120:]
             data+=os.read(m,65536)
         return data
     try:
         os.write(m,b'hi\r');out=until(b'\x1b[?2004h')
         Path(d,'a.png').rename(Path(d,'old.png'))
         os.write(m,b'draft\x1b[5~');strip=until(b'Esc return')
-        assert b'c=8,r=4,' in strip and b'c=13,r=4,' in strip,strip[-150:]
+        assert b'c=8,r=4,' in strip, "local PNG thumbnail missing"
+        assert b'c=13,r=4,' in strip, ("HTML thumbnail missing", re.findall(rb'c=\d+,r=\d+,',strip))
         os.write(m,b'\x1b[<0;18;21M');large=until(b'Esc close')
         assert b'Preview #2' in large and b'c=73,r=22,' in large
         os.write(m,b'\t');assert b'#00ff00' in until(b'Esc close')

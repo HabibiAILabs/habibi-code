@@ -31,6 +31,23 @@ fn static_body(source: str) -> str {
 fn clean_preview(dir: str) needs { std.os.Libc } {
     if (try std.os.remove_all(dir)).is_err() { return }
 }
+fn finished_preview(png: [u8]) -> bool {
+    if !png_header(png) || png_dim(png,16) != 800 || png_dim(png,20) != 480 { return false }
+    // The writer can still be running when the file first appears. Only show
+    // a complete PNG, including the zero-length IEND chunk and its checksum.
+    let end: Vec<u8> = [0,0,0,0,73,69,78,68,174,66,96,130]
+    for i in 0..end.len() {
+        if png[png.len()-end.len()+i] != end[i] { return false }
+    }
+    true
+}
+test "an unfinished or wrong-size browser screenshot cannot enter the gallery" {
+    let png: Vec<u8> = [137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,3,32,0,0,1,224,8,2,0,0,0,0,0,0,0,0,0,0,0,73,69,78,68,174,66,96,130]
+    assert finished_preview(png.view_of())
+    assert !finished_preview(png.view_of()[0..png.len()-1])
+    png[19] = 31
+    assert !finished_preview(png.view_of())
+}
 fn screenshot_html(source: str) -> str needs { std.os.Libc, std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
     let dir = std.os.temp_dir("/tmp","habibi-preview")?
     defer clean_preview(dir)
@@ -38,13 +55,29 @@ fn screenshot_html(source: str) -> str needs { std.os.Libc, std.sys.Process, std
     std.sys.Fs.write_atomic("$dir/index.html","$head${static_body(source)}</body>")?
     let browser = if std.sys.Fs.exists("/usr/bin/google-chrome")? { "/usr/bin/google-chrome" } else { "/usr/bin/chromium" }
     let cmd = std.sys.command(browser)
-    for arg in ["--headless","--disable-gpu","--hide-scrollbars","--no-first-run","--disable-background-networking","--disable-extensions","--disable-sync","--disable-component-update","--disable-default-apps","--mute-audio","--host-resolver-rules=MAP * ~NOTFOUND","--user-data-dir=$dir/profile","--window-size=800,480","--force-device-scale-factor=1","--screenshot=$dir/preview.png","file://$dir/index.html"] { std.sys.arg(mut cmd,arg) }
-    cmd.timeout_ns = 8000000000
-    let out = std.sys.run_bytes(cmd,65536)?
-    if out.timed_out || out.status != .Code(0) { return "" }
-    let png = std.sys.Fs.read_regular_bounded_nofollow("$dir/preview.png",8388608)?
-    if !png_header(png.view_of()) { return "" }
-    kitty(png.view_of())
+    for arg in ["--headless","--disable-gpu","--hide-scrollbars","--no-first-run","--no-default-browser-check",
+        "--disable-background-networking","--disable-extensions","--disable-sync","--disable-component-update",
+        "--disable-default-apps","--metrics-recording-only","--mute-audio","--run-all-compositor-stages-before-draw",
+        "--host-resolver-rules=MAP * ~NOTFOUND","--user-data-dir=$dir/profile","--window-size=800,480",
+        "--force-device-scale-factor=1","--screenshot=$dir/preview.png","file://$dir/index.html"] { std.sys.arg(mut cmd,arg) }
+    // Chrome launchers and helpers can retain output pipes after capture.
+    // Wait for the screenshot itself, with an independent deadline and cleanup.
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stdout = .Null
+    opts.stderr = .Null
+    let child = std.sys.spawn_io(cmd,opts)?
+    defer child.abort()
+    let start = std.perf.now_ns()
+    while std.perf.now_ns()-start < 15000000000 {
+        let status = child.wait_within(100000000)?
+        if std.sys.Fs.exists("$dir/preview.png")? {
+            let png = std.sys.Fs.read_regular_bounded_nofollow("$dir/preview.png",8388608)?
+            if finished_preview(png.view_of()) { return kitty(png.view_of()) }
+        }
+        if status.is_some() { break }
+    }
+    ""
 }
 fn local_file(path: str) -> bool needs { std.sys.Fs } {
     if !allowed_path(path) || path.contains(":") || path.len() > 1024 { return false }
