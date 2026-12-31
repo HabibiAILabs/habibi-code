@@ -295,8 +295,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
             p.kill()
             p.wait()
 
-    def terminal_until(master, token):
-        output = b""
+    def terminal_until(master, token, output=b""):
         end = time.monotonic() + 4
         while token not in output:
             assert time.monotonic() < end and select.select([master], [], [], 3)[0]
@@ -342,8 +341,9 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
             terminal_until(master, b"ChatGPT plan / a-plan")
             os.write(master, b"test\r")
             output = terminal_until(master, b"hello ")
-            if b"\x1b[?2004h" not in output.split(b"hello ")[-1]:
-                terminal_until(master, b"\x1b[?2004h")
+            # The idle frame can redraw the same reply, and the PTY can
+            # split the ready escape anywhere between two reads.
+            terminal_until(master, b"\x1b[?2004h", output.partition(b"hello ")[2])
             assert requests[-1]["model"] == "a-plan"
             os.write(master, b"/quit\r")
             terminal_until(master, b"\x1b[?1049l")
