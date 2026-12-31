@@ -130,7 +130,7 @@ habibi --rpc --provider chatgpt</code></pre>
 <section id="socket"><h2>Control a running instance</h2>
 <p>Find the private Unix socket in <code>/status</code>, on headless stderr or in the RPC <code>ready</code> event. Open one connection per request. Use <code>status</code> to check progress. Any process with socket access can submit work and approve tools.</p></section>
 <section id="performance"><h2>Measurements</h2>
-<p>The homepage numbers use a Linux x86-64 <a href="https://github.com/HabibiAILabs/habibi-code/actions/runs/53055147556">CI build at 9404c59</a> measured locally. The script runs a 100×24 pseudo-terminal with a temporary home, Ollama selected and MCP disabled. It measures startup through the first interactive prompt and samples resident memory from Linux <code>/proc</code>.</p>
+<p>The homepage numbers come from the Linux x86-64 <a href="https://github.com/HabibiAILabs/habibi-code/actions/runs/53055874981/job/164288956370">CI job at 9bac4b5</a>. The script runs a 100×24 pseudo-terminal with a temporary home, Ollama selected and MCP disabled. It measures startup through the first interactive prompt and samples resident memory from Linux <code>/proc</code>.</p>
 <pre><code>python3 scripts/smoke.py /path/to/habibi</code></pre>
 <p>One warm-up precedes five measured launches. Timings vary by machine. The measurements exclude model servers, network requests and tool processes.</p></section>
 <section id="safety"><h2>Safety &amp; limits</h2>
