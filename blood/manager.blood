@@ -1,0 +1,186 @@
+namespace habibi_blood
+
+// All edits are made to a private draft. The capability validates it again
+// under the user configuration lock and refuses to overwrite concurrent edits.
+struct Manager {
+    original: str = ""
+    draft: str = ""
+    servers: Vec<ServerConfig> = []
+    editing: bool = false
+    old_name: str = ""
+    name: Draft = Draft {}
+    http: bool = false
+    enabled: bool = true
+    command: Draft = Draft {}
+    args: Vec<Draft> = []
+    env: Vec<Draft> = []
+    url: Draft = Draft {}
+    bearer: Draft = Draft {}
+    field: u64 = 0
+}
+fn mcp_rows(text: str) -> Vec<ServerConfig> fails { std.json.Bad, InvalidArguments } {
+    let rows = parse_servers(text,true)?
+    rows.sort_by(|a: ServerConfig,b: ServerConfig| {
+        if a.name < b.name { .Less } else if a.name == b.name { .Equal } else { .Greater }
+    })
+    rows
+}
+fn edit_server(mut m: Manager, value: ServerConfig) {
+    m.editing = true
+    m.field = 0
+    m.old_name = value.name.clone()
+    m.name = filled(value.name)
+    m.http = !value.url.is_empty()
+    m.enabled = !value.disabled
+    m.command = filled(value.command)
+    m.url = filled(value.url)
+    m.bearer = filled(value.bearer)
+    m.args = [filled(arg) for arg in value.args]
+    m.env.clear()
+    for pair in value.env { m.env.push(filled(pair.0)); m.env.push(filled(pair.1)) }
+}
+fn changed_server(m: Manager) -> str fails { InvalidArguments, std.json.Bad } {
+    let name = m.name.text.trim()
+    if !mcp_name(name,true) { fail InvalidArguments {} }
+    let fields = "\"disabled\":${!m.enabled}"
+    if m.http {
+        fields.push(",\"url\":${std.json.encode(m.url.text.trim())}")
+        if !m.bearer.text.trim().is_empty() { fields.push(",\"bearer_token_env\":${std.json.encode(m.bearer.text.trim())}") }
+    } else {
+        let args = [item.text.clone() for item in m.args]
+        let env: Map<str,str> = Map.new()
+        for i in 0..m.env.len()/2 {
+            let key = m.env[i*2].text.trim()
+            if env.contains(key) { fail InvalidArguments {} }
+            env.insert(key,m.env[2*i+1].text.trim())
+        }
+        fields.push(",\"command\":${std.json.encode(m.command.text.trim())},\"args\":${std.json.encode(args)},\"env_from\":${std.json.encode(env)}")
+    }
+    let root = std.json.decode<Map<str,std.json.Value>>(m.draft)?
+    let items = std.json.Cursor.new(m.draft).field("mcpServers")?.decode<Map<str,std.json.Value>>()?
+    if name != m.old_name && items.contains(name) { fail InvalidArguments {} }
+    if !m.old_name.is_empty() {
+        let _ = items.remove(m.old_name)
+        if name != m.old_name && root.get_view("subscriptions") is .Some(filters) {
+            let entries = std.json.decode<Map<str,std.json.Value>>(std.json.encode(filters.to_owned()))?
+            if entries.remove(m.old_name) is .Some(filter) { entries.insert(name.clone(),filter) }
+            root.insert("subscriptions",std.json.decode<std.json.Value>(std.json.encode(entries))?)
+        }
+    }
+    items.insert(name,std.json.decode<std.json.Value>("{$fields}")?)
+    root.insert("mcpServers",std.json.decode<std.json.Value>(std.json.encode(items))?)
+    "${std.json.encode(root)}\n"
+}
+fn edit_server_key(mut m: Manager, k: Stroke) {
+    let code = k.code.clone()
+    let count: u64 = if m.http { 5 } else { 4+m.args.len()+m.env.len() }
+    let i = m.field
+    let toggle = code == "left" || code == "right" || (code == "text" && k.text == " ")
+    if code == "tab" || code == "down" { m.field = (i+1)%count }
+    else if code == "up" || code == "backtab" { m.field = (i+count-1)%count }
+    else if code == "f2" || (i == 1 && toggle) { m.http = !m.http; m.field = 1 }
+    else if i == 2 && toggle { m.enabled = !m.enabled }
+    else if code == "f3" && !m.http && m.args.len() < 256 { m.args.push(Draft {}); m.field = 3+m.args.len() }
+    else if code == "f4" && !m.http && m.env.len() < 256 {
+        m.field = 4+m.args.len()+m.env.len()
+        m.env.push(Draft {})
+        m.env.push(Draft {})
+    } else if code == "ctrl-d" {
+        if m.http || i < 4 { return }
+        if i < 4+m.args.len() { let _ = m.args.remove(i-4) ?? { return } }
+        else {
+            let j = (i-4-m.args.len())/2*2
+            let _ = m.env.remove(j) ?? { return }
+            let _ = m.env.remove(j) ?? { return }
+        }
+        m.field = std.num.min<u64>(i,3+m.args.len()+m.env.len())
+    } else if code != "newline" {
+        if i == 0 { edit_draft(mut m.name,k) }
+        else if i == 3 && m.http { edit_draft(mut m.url,k) }
+        else if i == 4 && m.http { edit_draft(mut m.bearer,k) }
+        else if i == 3 { edit_draft(mut m.command,k) }
+        else if i >= 4 && i < 4+m.args.len() { edit_draft(mut m.args[i-4],k) }
+        else if i >= 4+m.args.len() { edit_draft(mut m.env[i-4-m.args.len()],k) }
+    }
+}
+fn manager_key(mut p: Panel, k: Stroke) -> str {
+    let code = k.code.clone()
+    let text = if code == "text" { k.text.clone() } else { "" }
+    let i = p.selected
+    let count = p.manager.servers.len()
+    p.error = ""
+    if p.manager.editing {
+        if code == "esc" { p.manager.editing = false }
+        else if code == "enter" {
+            try {
+                let next = changed_server(p.manager)?
+                let rows = mcp_rows(next)?
+                for j in 0..rows.len() { if rows[j].name == p.manager.name.text.trim() { p.selected = j } }
+                p.manager.servers = rows
+                p.manager.draft = next
+                p.manager.editing = false
+            } catch { InvalidArguments { .. } | std.json.Bad { .. } => { p.error = "Invalid server. Check the name, transport, environment names and URL." } }
+        } else { edit_server_key(mut p.manager,k) }
+        return ""
+    }
+    if p.confirm {
+        p.confirm = false
+        if code == "enter" { p.intent = "save"; return "/panel-action" }
+        return ""
+    }
+    if code == "esc" || code == "interrupt" { p = Panel {}; return "" }
+    if code == "up" && i > 0 { p.selected -= 1 }
+    if code == "down" && i+1 < count { p.selected += 1 }
+    if text == "n" { edit_server(mut p.manager,ServerConfig { name: "" }) }
+    if text == "s" { p.confirm = true }
+    if i >= count { return "" }
+    let row = p.manager.servers[i].clone()
+    if text == "e" || code == "enter" { edit_server(mut p.manager,row) }
+    if text == "d" || text == " " {
+        let action = if text == "d" { "remove" } else if row.disabled { "enable" } else { "disable" }
+        try {
+            let next = edit_servers(p.manager.draft,["mcp",action,row.name.clone()])?
+            p.manager.servers = mcp_rows(next)?
+            p.manager.draft = next
+            if p.selected >= p.manager.servers.len() && p.selected > 0 { p.selected -= 1 }
+        } catch { InvalidArguments { .. } | std.json.Bad { .. } => { p.error = "Could not edit MCP entry." } }
+    }
+    if text == "a" || text == "l" {
+        if row.url.is_empty() || row.disabled || p.manager.original != p.manager.draft { p.error = "Select a saved, enabled HTTP server first." }
+        else { p.intent = if text == "a" { "login" } else { "logout" }; return "/panel-action" }
+    }
+    ""
+}
+fn manager_frame(p: Panel, w: u64, h: u64) -> str {
+    let m = p.manager
+    let rows: Vec<str> = []
+    let title = " MCP servers · user configuration"
+    let help = "n new · e edit · Space enable/disable · d delete · a login · l logout · s save · Esc cancel"
+    let selected = p.selected
+    if m.editing {
+        title = " MCP server · Enter accept draft · Esc discard"
+        selected = m.field
+        help = "Tab/↑/↓ field · F2 transport · F3 argument · F4 environment · Ctrl-D remove · Ctrl-U clear"
+        rows.push("Name: ${m.name.text}")
+        rows.push("Transport: ${if m.http { "HTTP" } else { "stdio" }}")
+        rows.push("Enabled: ${m.enabled}")
+        if m.http { rows.push("URL: ${m.url.text}"); rows.push("Bearer token environment variable: ${m.bearer.text}") }
+        else {
+            rows.push("Command: ${m.command.text}")
+            for arg in m.args { rows.push("Argument: ${arg.text}") }
+            for i in 0..m.env.len()/2 {
+                rows.push("Child variable: ${m.env[2*i].text}")
+                rows.push("Source variable: ${m.env[2*i+1].text}")
+            }
+        }
+    } else {
+        for item in m.servers {
+            let state = if item.disabled { "disabled" } else { "enabled" }
+            let transport = if item.url.is_empty() { "stdio · ${item.command}" } else { "HTTP · ${item.url}" }
+            rows.push("${item.name} · $state · $transport")
+        }
+        if rows.is_empty() { rows.push("No configured servers. Press n to add one.") }
+    }
+    let warning = if p.confirm { "Enabled programs run unsandboxed. Enter confirms saving; any other key cancels." } else { p.error.clone() }
+    "\x1b[1;36m${fit_bar(title,w)}\x1b[0m${draw_lines(rows,2,h-4,selected,w)}\x1b[${h-2};1H\x1b[33m${fit_bar(warning,w)}\x1b[0m\x1b[${h-1};1H${fit_bar(help,w)}"
+}

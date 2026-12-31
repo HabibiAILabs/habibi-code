@@ -1,0 +1,213 @@
+namespace habibi_blood
+fn ready(session: str, auto: bool, socket: str, journal: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let mode = if auto { "auto_approve" } else { "ask" }
+    std.sys.Stdio.write_out("{\"event\":\"ready\",\"version\":1,\"session_id\":\"$session\",\"journal\":$journal,\"socket\":$socket,\"tools\":\"$mode\"}\n")?
+}
+fn rpc_error(id: str, message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("{\"id\":$id,\"error\":{\"message\":${std.json.encode(message)}}}\n")?
+}
+fn reject(mut out: str, id: str, message: str) {
+    out.push("{\"id\":$id,\"error\":{\"message\":${std.json.encode(message)}}}\n")
+}
+fn private_rpc(text: str) -> bool {
+    text == "/secret" || text == "/secret list" || text == "/secret clear" ||
+        (text.starts_with("/secret clear ") && secret_name(text[14..text.len()]))
+}
+fn next_follow_up(mut q: RunQueue) -> str {
+    q.follow.remove(0) ?? ""
+}
+fn next_command(mut q: RunQueue) -> str {
+    q.local_commands.remove(0) ?? ""
+}
+fn dispatch(raw: str, session: str, socket: str, mut command: str, mut output: str) -> bool fails { std.json.Bad, std.Malformed } {
+    let req = std.json.Cursor.new(raw)
+    let id = if req.get_field("id")? is .Some(field) { std.text.from_utf8_slice(field.raw()?)? } else { "null" }
+    let kind = std.json.Cursor.new(id).kind()?
+    if kind != .Number && kind != .Str { reject(mut output,id,"Request needs a string or numeric id"); return false }
+    let method = try { req.field("method")?.as_str()? } catch {
+        std.json.Bad { .. } => { reject(mut output,id,"Missing method"); return false }
+    }
+    if method == "status" {
+        output.push("{\"id\":$id,\"result\":{\"session_id\":\"$session\",\"busy\":false,\"stopping\":false,\"queued\":0,\"pending_approvals\":[],\"socket\":$socket}}\n")
+        return false
+    }
+    if method == "prompt" || method == "follow_up" || method == "steer" {
+        let text = try { req.field("params")?.field("text")?.as_str()? } catch { std.json.Bad { .. } => { reject(mut output,id,"params.text must be a string"); return false } }
+        if text.trim().is_empty() || text.len() > 524288 { reject(mut output,id,"Text must contain 1–524288 bytes"); return false }
+        if method == "steer" { reject(mut output,id,"No active run to steer"); return false }
+        if text.trim().starts_with("/secret") && !private_rpc(text.trim()) { reject(mut output,id,"Private dialogs require a terminal"); return false }
+        command = text
+    } else if method == "shutdown" { command = "" }
+    else if method == "approve" { let _ = check_approval(raw,"",id,mut output); return false }
+    else if method.is_empty() { reject(mut output,id,"Missing method"); return false }
+    else if method != "stop" { reject(mut output,id,"Unknown method: $method"); return false }
+    output.push("{\"id\":$id,\"result\":{\"accepted\":true}}\n")
+    method != "stop"
+}
+fn route(raw: str, session: str, socket: str, mut command: str, mut response: str) -> bool {
+    try { dispatch(raw,session,socket,mut command,mut response)? } catch {
+        std.Malformed { .. } => { reject(mut response,"null","Invalid UTF-8"); false },
+        std.json.Bad { .. } => { reject(mut response,"null","Invalid JSON"); false }
+    }
+}
+fn rpc_next(mut q: RunQueue, session: str, listener: Option<std.os.Fd>, socket: str) -> str needs { std.os.Libc, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let command = ""
+    loop {
+        if listener is .Some(fd) {
+            if !rpc_readable(q) {
+                if std.os.term_poll(fd.borrow().raw_fd(),1,25) > 0 {
+                    let done = try { service_one(fd,session,socket,mut command)? } catch { std.os.Errno { .. } => false, std.Malformed { .. } => false }
+                    if done { return command }
+                }
+                continue
+            }
+        }
+        let raw = rpc_input(mut q)? ?? { continue }
+        if raw == "/quit" { return "" }
+        let response = ""
+        let done = route(raw,session,socket,mut command,mut response)
+        std.sys.Stdio.write_out(response)?
+        if done { return command }
+    }
+}
+fn rpc_delta(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !text.is_empty() { std.sys.Stdio.write_out("{\"event\":\"text_delta\",\"text\":${std.json.encode(text)}}\n")? }
+}
+fn rpc_end(error: str, queued: u64 = 0) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let reason = if error.is_empty() { "null" } else { std.json.encode(error) }
+    std.sys.Stdio.write_out("{\"event\":\"run_finished\",\"cancelled\":false,\"error\":$reason}\n{\"event\":\"idle\",\"cancelled\":false,\"error\":$reason,\"queued\":$queued}\n")?
+}
+struct RunQueue {
+    ed: Editor
+    keyboard: bool
+    secure: bool = false
+    pics: Vec<Picture>
+    steer: Vec<str>
+    follow: Vec<str>
+    cancel: str
+    fragment: std.bytes.Bytes
+    lines: Vec<str>
+    preview: str = ""
+    settings: str = ""
+    local_commands: Vec<str> = []
+}
+fn new_queue() -> RunQueue { RunQueue { ed: editor(), keyboard: false, pics: [], steer: [], follow: [], cancel: "", fragment: std.bytes.Bytes.new(), lines: [] } }
+@derive(Copy)
+struct ActiveRun { session: view str, socket: view str, key: view str }
+fn approval(mut q: RunQueue, line: str, active: ActiveRun, mut response: str) -> str fails { std.json.Bad, std.Malformed } {
+    let req = std.json.Cursor.new(line)
+    let id = if req.get_field("id")? is .Some(field) { std.text.from_utf8_slice(field.raw()?)? } else { "null" }
+    let kind = std.json.Cursor.new(id).kind()?
+    if kind != .Number && kind != .Str { reject(mut response,id,"Request needs a string or numeric id"); return "" }
+    let method = try { req.field("method")?.as_str()? } catch { std.json.Bad { .. } => { reject(mut response,id,"Missing method"); return "" } }
+    if method == "status" {
+        let approvals = if active.key.is_empty() { "[]" } else { "[${std.json.encode(active.key.to_owned())}]" }
+        response.push("{\"id\":$id,\"result\":{\"session_id\":\"${active.session}\",\"busy\":true,\"stopping\":false,\"queued\":${q.follow.len()},\"pending_approvals\":$approvals,\"socket\":${active.socket}}}\n")
+        return ""
+    }
+    if method == "steer" || method == "follow_up" || method == "prompt" {
+        let text = try { req.field("params")?.field("text")?.as_str()? } catch { std.json.Bad { .. } => { reject(mut response,id,"params.text must be a string"); return "" } }
+        if text.trim().is_empty() || text.len() > 524288 { reject(mut response,id,"Text must contain 1–524288 bytes"); return "" }
+        if text.trim().starts_with("/secret") && (method != "follow_up" || !private_rpc(text.trim())) { reject(mut response,id,"Use a local secret command when idle"); return "" }
+        if method == "prompt" { reject(mut response,id,"Agent busy; use steer or follow_up"); return "" }
+        if method == "steer" {
+            if q.steer.len() >= 32 { reject(mut response,id,"Steering queue full or run ending"); return "" }
+            q.steer.push(text)
+        } else {
+            if q.follow.len() >= 32 { reject(mut response,id,"Follow-up queue full"); return "" }
+            q.follow.push(text)
+        }
+        response.push("{\"id\":$id,\"result\":{\"accepted\":true}}\n")
+        return ""
+    }
+    let answer = if method == "stop" || method == "shutdown" { method.clone() } else {
+        if method != "approve" { reject(mut response,id,"Unknown method: $method"); return "" }
+        let value = check_approval(line,active.key,id,mut response)
+        if value.is_empty() { return "" }
+        value
+    }
+    response.push("{\"id\":$id,\"result\":{\"accepted\":true}}\n")
+    answer
+}
+fn socket_approval(mut q: RunQueue, fd: std.os.Fd, session: str, socket: str, key: str) -> str needs { std.os.Libc } fails { std.os.Errno, std.Malformed, std.json.Bad } {
+    let client = std.os.unix_accept(fd)?
+    errdefer { drop_socket(move client) }
+    let response = ""
+    let answer = approval(mut q,control_read(client)?,ActiveRun { session, socket, key },mut response)?
+    std.os.write_all(client,response)?
+    drop_socket(move client)
+    answer
+}
+fn permission(mut q: RunQueue, session: str, key: str, call: str, listener: Option<std.os.Fd>, socket: str) -> str needs { std.os.Libc, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Stdio.write_out("{\"event\":\"permission\",\"call\":$call}\n")?
+    loop {
+        if listener is .Some(fd) {
+            if !rpc_readable(q) {
+                if std.os.term_poll(fd.borrow().raw_fd(),1,25) > 0 {
+                    let decision = try { socket_approval(mut q,fd,session,socket,key)? } catch {
+                        std.os.Errno { .. } | std.Malformed { .. } | std.json.Bad { .. } => { continue }
+                    }
+                    if !decision.is_empty() { return decision }
+                }
+                continue
+            }
+        }
+        let line = rpc_input(mut q)? ?? { continue }
+        if line == "/quit" { return "shutdown" }
+        let response = ""
+        let decision = try { approval(mut q,line,ActiveRun { session, socket, key },mut response)? } catch { std.json.Bad { .. } => { reject(mut response,"null","Invalid approval"); "" }, _ => ? }
+        std.sys.Stdio.write_out(response)?
+        if !decision.is_empty() { return decision }
+    }
+}
+
+fn rpc_readable(q: RunQueue) -> bool needs { std.os.Libc } {
+    !q.lines.is_empty() || std.os.term_poll(0,1,0) > 0
+}
+// One read at most. Never wait on the rest of a fragmented JSON or UTF-8 sequence.
+fn rpc_input(mut q: RunQueue) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if q.lines.is_empty() {
+        let bytes = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in(mut bytes)? == 0 { return .Some("/quit") }
+        for b in bytes.view_of() {
+            if b == 10 {
+                q.lines.push(q.fragment.to_str()?)
+                q.fragment.clear()
+            } else {
+                if q.fragment.len() >= 1048576 { fail std.Malformed { at: 1048576 } }
+                q.fragment.push_byte(b)
+            }
+        }
+    }
+    if q.lines.is_empty() { return .None }
+    .Some(q.lines.remove(0) ?? "")
+}
+
+fn check_approval(raw: str, key: str, id: str, mut response: str) -> str {
+    let req = std.json.Cursor.new(raw)
+    let call = try { req.field("params")?.field("call_id")?.as_str()? } catch { std.json.Bad { .. } => { reject(mut response,id,"Missing call_id"); return "" } }
+    let allowed = try { req.field("params")?.field("allow")?.as_bool()? } catch { std.json.Bad { .. } => { reject(mut response,id,"allow must be boolean"); return "" } }
+    if key.is_empty() || key != call { reject(mut response,id,"Unknown or expired approval"); return "" }
+    if allowed { "allow" } else { "deny" }
+}
+
+fn pump(mut q: RunQueue, listener: Option<std.os.Fd>, session: str, socket: str, stdin: bool = true) needs { std.os.Libc, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if listener is .Some(ls) {
+        if std.os.term_poll(ls.borrow().raw_fd(),1,0) > 0 {
+            q.cancel = try { socket_approval(mut q,ls,session,socket,"")? } catch {
+                std.os.Errno { .. } | std.Malformed { .. } | std.json.Bad { .. } => { return }
+            }
+        }
+    }
+    if stdin && q.cancel.is_empty() && rpc_readable(q) {
+        if rpc_input(mut q)? is .Some(raw) {
+            if raw == "/quit" { q.cancel = "shutdown" }
+            else {
+                let response = ""
+                let decision = try { approval(mut q,raw,ActiveRun { session, socket, key: "" },mut response)? } catch { std.json.Bad { .. } => { reject(mut response,"null","Invalid request"); "" }, _ => ? }
+                q.cancel = decision
+                std.sys.Stdio.write_out(response)?
+            }
+        }
+    }
+}

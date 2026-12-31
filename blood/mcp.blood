@@ -1,0 +1,174 @@
+namespace habibi_blood
+
+fn mcp_connect(server: ServerConfig, mut stream: RunStream, deadline: u64) -> Connection
+    needs { McpAuth, std.sys.Env, std.sys.Process, std.sys.Clock, Http, RunEvents }
+    fails { ProtocolError, ProviderError, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let child: Option<std.sys.IoChild> = if server.url.is_empty() { .Some(mcp_spawn(server)?) } else { .None }
+    let client = Connection { server: server.clone(), child: move child, incoming: frames(), connected: std.sys.Clock.now() }
+    errdefer { disconnect(move client) }
+    if !server.legacy {
+        client.state = "probing"
+        client.version = "2026-07-28"
+        let probe = mcp_exchange(mut client,mut stream,"server/discover","{}",deadline)?
+        if probe != "unsupported" {
+            let info = std.json.Cursor.new(probe)
+            if info.field("resultType")?.as_str()? != "complete" || !info.field("supportedVersions")?.decode<Vec<str>>()?.contains(client.version) { fail ProtocolError {} }
+            client.has_tools = info.field("capabilities")?.opt_field("tools")?.is_some()
+            subscribe(mut client,mut stream,deadline)?
+            return move client
+        }
+        client.session = ""
+        client.version = "2025-11-25"
+    }
+    client.state = "initializing"
+    let intro = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"habibi-blood\",\"version\":\"${app_version()}\"}}"
+    let result = mcp_exchange(mut client,mut stream,"initialize",intro,deadline)?
+    let obj = std.json.Cursor.new(result)
+    let version = obj.field("protocolVersion")?.as_str()?
+    if version != "2025-11-25" && version != "2025-06-18" && version != "2025-03-26" && version != "2024-11-05" { fail ProtocolError {} }
+    client.version = version
+    if obj.opt_field("capabilities")? is .Some(caps) { client.has_tools = caps.opt_field("tools")?.is_some() }
+    mcp_exchange(mut client,mut stream,"notifications/initialized","{}",deadline)?
+    client.state = "legacy"
+    for uri in server.filter.resourceSubscriptions {
+        mcp_exchange(mut client,mut stream,"resources/subscribe","{\"uri\":${std.json.encode(uri)}}",deadline)?
+    }
+    move client
+}
+fn discover_tools(mut client: Connection, mut stream: RunStream, deadline: u64, available: u64)
+    needs { McpAuth, std.sys.Process, std.sys.Clock, Http, RunEvents }
+    fails { ProtocolError, ProviderError, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let tools: Vec<ToolSpec> = []
+    let names: Set<str> = Set.new()
+    let cursors: Set<str> = Set.new()
+    let params = "{}"
+    client.dirty = false
+    if !client.has_tools { return }
+    let bytes: u64 = 0
+    loop {
+        let list = mcp_exchange(mut client,mut stream,"tools/list",params,deadline)?
+        let obj = std.json.Cursor.new(list)
+        for item in obj.field("tools")?.decode<Vec<std.json.Value>>()? {
+            let encoded = std.json.encode(item)
+            let f = std.json.Cursor.new(encoded)
+            let short = f.field("name")?.as_str()?
+            let name = "mcp__${client.server.name}__$short"
+            let parameters = f.field("inputSchema")?.decode<std.json.Value>()?
+            if short.is_empty() || !mcp_name(name,false) || !names.insert(name.clone()) || !parameters.is_object() || tools.len() >= 256 { fail ProtocolError {} }
+            if f.field("inputSchema")?.field("type")?.as_str()? != "object" { fail ProtocolError {} }
+            let description = "MCP server ${client.server.name} (untrusted description): ${f.str_or("description","")?}"
+            let spec = ToolSpec { name, description, parameters }
+            let size = std.json.encode(spec).len()
+            bytes += size
+            if size > 1048576 || bytes > available { fail ProtocolError {} }
+            tools.push(spec)
+        }
+        let .Some(next) = obj.opt_field("nextCursor")? else { break }
+        let cursor = next.as_str()?
+        if cursor.is_empty() || cursors.len() >= 256 || !cursors.insert(cursor.clone()) { fail ProtocolError {} }
+        params = "{\"cursor\":${std.json.encode(cursor)}}"
+    }
+    client.tools = tools
+    client.bytes = bytes
+    client.stale = false
+}
+fn refresh_tools(mut client: Connection, mut stream: RunStream, deadline: u64, available: u64, first: bool)
+    needs { McpAuth, std.sys.Env, std.sys.Process, std.sys.Clock, Http, RunEvents }
+    fails { ProtocolError, ProviderError, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let initial = first
+    if !first && !drain_notifications(mut client)? {
+        if std.sys.Clock.now()-client.connected > 60000000000 { client.retries = 0 }
+        if client.retries >= 5 { fail ProviderError { message: "MCP connection repeatedly interrupted. Check server and reload." } }
+        let count = client.retries+1
+        let delay: u64 = 100000000
+        for i in 1..count { delay *= 2 }
+        let until = std.sys.Clock.now()+delay
+        while std.sys.Clock.now() < until {
+            mcp_poll(mut stream,deadline)?
+            std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+        }
+        let replacement = mcp_connect(client.server,mut stream,deadline)?
+        disconnect(std.mem.replace(mut client,move replacement))
+        client.retries = count
+        initial = true
+    }
+    for pass in 0..2 {
+        if !client.dirty { break }
+        try { discover_tools(mut client,mut stream,deadline,available)? } catch {
+            ProtocolError { .. } | std.json.Bad { .. } => {
+                if initial || (client.server.url.is_empty() && client.child.is_none()) { fail ProtocolError {} }
+                client.stale = true
+                break
+            }, _ => ?
+        }
+        initial = false
+    }
+}
+fn collect_tools(mut peers: Connections, mut stream: RunStream) -> Vec<ToolSpec>
+    needs { McpSettings, McpAuth, std.sys.Env, std.sys.Process, std.sys.Clock, Http, RunEvents }
+    fails { ProtocolError, ProviderError, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let tools: Vec<ToolSpec> = []
+    if peers.ready && peers.entries.is_empty() { return tools }
+    let deadline = std.sys.Clock.now()+30000000000
+    let servers: Vec<ServerConfig> = if peers.ready { [] } else { McpSettings.servers()? }
+    if servers.is_empty() && peers.entries.is_empty() { peers.ready = true; return tools }
+    RunEvents.begin(mut stream)
+    defer RunEvents.end(mut stream)
+    for server in servers {
+        let client = mcp_connect(server,mut stream,deadline)?
+        peers.entries.push_linear(move client)
+    }
+    let bytes: u64 = 0
+    for entry in peers.entries { bytes += entry.bytes }
+    for i in 0..peers.entries.len() {
+        bytes -= peers.entries[i].bytes
+        refresh_tools(mut peers.entries[i],mut stream,deadline,4194304-bytes,!peers.ready)?
+        bytes += peers.entries[i].bytes
+        for tool in peers.entries[i].tools {
+            tools.push(tool.clone())
+        }
+    }
+    peers.ready = true
+    tools
+}
+fn invoke_registered(mut peers: Connections, f: Function, mut stream: RunStream) -> str
+    needs { McpAuth, std.sys.Process, std.sys.Clock, Http, RunEvents }
+    fails { ProtocolError, ProviderError, std.sys.IoError, std.json.Bad, std.Malformed } {
+    for i in 0..peers.entries.len() {
+        let prefix = "mcp__${peers.entries[i].server.name}__"
+        if !f.name.starts_with(prefix) { continue }
+        let found = false
+        for tool in peers.entries[i].tools {
+            if tool.name != f.name { continue }
+            if !matches_input(tool.parameters,f.arguments) {
+                return r#"{"isError":true,"content":[{"type":"text","text":"Arguments do not match the listed MCP tool schema."}]}"#
+            }
+            found = true
+        }
+        if !found { fail ProtocolError {} }
+        let params = "{\"name\":${std.json.encode(f.name[prefix.len()..f.name.len()].clone())},\"arguments\":${std.json.encode(f.arguments)}}"
+        let result = mcp_exchange(mut peers.entries[i],mut stream,"tools/call",params,std.sys.Clock.now()+120000000000)?
+        if result.len() > 1048576 { fail ProtocolError {} }
+        return result
+    }
+    fail ProtocolError {}
+}
+// --mcp-stdio is the explicit, approval-gated compatibility path. It never
+// starts the executable to populate the model's initial catalog.
+fn invoke_legacy(server: str, f: Function, mut stream: RunStream) -> str
+    needs { McpAuth, std.sys.Env, std.sys.Process, std.sys.Clock, Http, RunEvents }
+    fails { ProtocolError, ProviderError, std.sys.IoError, std.json.Bad, std.Malformed, NotFound } {
+    let call = f.name == "mcp_call"
+    let params = if call {
+        let name = std.json.encode(arg_text(f,"tool")?)
+        let args = std.json.decode<std.json.Value>(arg_text(f,"json")?)?
+        if !args.is_object() { fail ProtocolError {} }
+        "{\"name\":$name,\"arguments\":${std.json.encode(args)}}"
+    } else { "{}" }
+    let deadline = std.sys.Clock.now()+120000000000
+    let client = mcp_connect(ServerConfig { name: "legacy", command: server.clone(), legacy: true },mut stream,deadline)?
+    defer disconnect(move client)
+    let result = mcp_exchange(mut client,mut stream,if call { "tools/call" } else { "tools/list" },params,deadline)?
+    if result.len() > 1048576 { fail ProtocolError {} }
+    result
+}

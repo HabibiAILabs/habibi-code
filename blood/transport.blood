@@ -1,0 +1,163 @@
+namespace habibi_blood
+
+fn drop_socket(move fd: std.os.Fd) needs { std.os.Libc } {
+    std.os.close_quiet(move fd)
+}
+fn provider_headers(backend: Backend) -> Vec<str> needs { Accounts } fails { ProviderError } {
+    let headers: Vec<str> = ["Content-Type: application/json","Expect:"]
+    if backend.provider == "ollama" { return headers }
+    let token = Accounts.get(backend.provider)?
+    headers.push("Accept: text/event-stream")
+    headers.push("Authorization: Bearer $token")
+    if backend.provider == "codex" {
+        headers.push("User-Agent: habibi-blood/${app_version()}")
+    } else {
+        headers.push("anthropic-version: 2023-06-01")
+        headers.push("anthropic-beta: claude-code-20250219,oauth-2025-04-20")
+        headers.push("User-Agent: claude-cli/2.1.2")
+        headers.push("x-app: cli")
+    }
+    headers
+}
+fn transient(status: i32, result: i32) -> bool {
+    // libcurl errors are -(1 + CURLcode). Only DNS, connect and timeout
+    // failures before a response can be retried.
+    if status == 0 { return result == -7 || result == -8 || result == -29 }
+    status == 408 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504 || status == 529
+}
+fn plan_failure(status: i32, code: str, param: str) -> str {
+    let reason = if code == "subscription_sharing_user_not_eligible" {
+        "Plan usage is unavailable for this account or workspace."
+    } else if status == 429 || code == "subscription_sharing_usage_limit_exceeded" {
+        "Usage limit reached. Check plan and app limits: https://chatgpt.com/settings/usage"
+    } else if code == "subscription_sharing_usage_unavailable" || code == "subscription_sharing_user_unavailable" || status == 503 {
+        "ChatGPT plan temporarily unavailable. Try again later."
+    } else if code == "subscription_sharing_unsupported_capability" {
+        "This model, tool or parameter is unsupported for plan usage."
+    } else if status == 401 || code == "subscription_sharing_invalid_user" {
+        "Check the active account and permissions with habibi-blood accounts chatgpt."
+    } else if status == 403 { "Check workspace policy, region and plan permissions." }
+    else { "Check connection, model and permission to use your plan." }
+    let detail = if status > 0 { " HTTP $status" } else { "" }
+    if (code.starts_with("subscription_sharing_") || code.starts_with("chatpass_v2_")) && code.len() <= 96 && safe_header(code) { detail.push(" $code") }
+    if !param.is_empty() && param.len() <= 96 && safe_header(param) { detail.push(" param=$param") }
+    "ChatGPT plan request failed$detail. $reason"
+}
+fn plan_error_fields(body: str) -> (str,str) {
+    let obj = std.json.Cursor.new(body)
+    let error = obj.field("error") ?? obj
+    (error.str_or("code","") ?? "", error.str_or("param","") ?? "")
+}
+fn request_reference(handle: u64) -> str needs { Http } {
+    let buf = std.bytes.Bytes.zeroed(128)
+    let n = Http.request_id(handle,mut buf.slice_mut(0,128))
+    if n <= 0 { return "" }
+    let id = std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? ""
+    if safe_header(id) { " Request: $id" } else { "" }
+}
+fn stream_output(mut stream: RunStream, text: str, silent: bool) needs { RunEvents } fails { ProviderError } {
+    if silent || text.is_empty() { return }
+    RunEvents.publish(mut stream,.Delta { text: text.clone() })?
+}
+fn receive_http(handle: u64, mut stream: RunStream, provider: str, silent: bool, mut state: Completion, mut status: i32) -> bool needs { Http, RunEvents, std.sys.Clock } fails { std.Malformed, std.json.Bad, IncompleteReply, ProviderError } {
+    defer Http.close(handle)
+    let buf = std.bytes.Bytes.zeroed(65536)
+    let total: u64 = 0
+    let rejected = std.bytes.Bytes.new()
+    let idle = std.sys.Clock.now()
+    loop {
+        RunEvents.poll(mut stream,!silent)?
+        if stream.cancelled() { return true }
+        let n = Http.next(handle,mut buf.slice_mut(0,65536),mut status)
+        if provider == "codex" && status >= 300 {
+            if n >= 0 && rejected.len()+n.to_u64() <= 65536 && std.sys.Clock.now()-idle < 5000000000 {
+                rejected.push_bytes(buf.view_of()[0..n.to_u64()])
+                continue
+            }
+            let parts = plan_error_fields(rejected.to_str() ?? "")
+            if total == 0 && transient(status,n) && status != 429 && parts.0 != "subscription_sharing_usage_limit_exceeded" { return false }
+            fail ProviderError { message: "${plan_failure(status,parts.0,parts.1)}${request_reference(handle)}" }
+        }
+        if status >= 300 || n < -1 {
+            if total == 0 && transient(status,n) { return false }
+            fail ProviderError { message: "${provider_label(provider)} request failed (HTTP $status). Check connection, model and access." }
+        }
+        if n == 0 {
+            if std.sys.Clock.now()-idle > 120000000000 { fail IncompleteReply {} }
+            continue
+        }
+        if n == -1 {
+            if status != 200 { fail IncompleteReply {} }
+            if !state.line.is_empty() {
+                let line = state.line.to_str()?
+                stream_output(mut stream,stream_line(mut state,provider,line)?,silent)?
+            }
+            stream_output(mut stream,stream_line(mut state,provider,"")?,silent)?
+            break
+        }
+        idle = std.sys.Clock.now()
+        total += n.to_u64()
+        if total > 33554432 { fail IncompleteReply {} }
+        for byte in buf.view_of()[0..n.to_u64()] {
+            if byte == 10 {
+                let line = state.line.to_str()?
+                state.line.clear()
+                stream_output(mut stream,stream_line(mut state,provider,line)?,silent)?
+            } else if byte != 13 {
+                if state.line.len()+state.data.len() >= 8388608 { fail IncompleteReply {} }
+                state.line.push_byte(byte)
+            }
+        }
+        if state.done { break }
+    }
+    true
+}
+fn stream_completion(backend: Backend, mut stream: RunStream, body: str, silent: bool) -> Round needs { Http, Accounts, RunEvents, std.sys.Clock, std.sys.Random } fails { std.Malformed, std.json.Bad, IncompleteReply, ProviderError, std.os.Errno } {
+    if body.len() > 33554432 { fail ProviderError { message: "Model request exceeds 32 MiB" } }
+    let provider = backend.provider.clone()
+    let url = if provider == "codex" { "https://api.openai.com/v1/responses" }
+        else if provider == "claude" { "https://api.anthropic.com/v1/messages" }
+        else { "${backend.url}/api/chat" }
+    let headers = provider_headers(backend)?
+    RunEvents.begin(mut stream)
+    defer RunEvents.end(mut stream)
+    let state = completion()
+    let attempt: u64 = 0
+    let delay: u64 = 2
+    loop {
+        let status: i32 = 0
+        let handle = start_http(url,body,headers,300)?
+        let success = receive_http(handle,mut stream,provider,silent,mut state,mut status)?
+        if stream.cancelled() { return Round { text: "", calls: [], native: [] } }
+        if success { break }
+        if attempt == 5 { fail ProviderError { message: "${provider_label(provider)} unavailable after retries (HTTP $status)" } }
+        attempt += 1
+        RunEvents.publish(mut stream,.Retry { attempt, delay })?
+        let start = std.sys.Clock.now()
+        while std.sys.Clock.now()-start < delay*1000000000 {
+            RunEvents.poll(mut stream,!silent)?
+            if stream.cancelled() { return Round { text: "", calls: [], native: [] } }
+            std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+        }
+        delay *= 2
+    }
+    let round = finish_round(state,provider)?
+    if state.text.is_empty() && !round.text.is_empty() {
+        stream_output(mut stream,round.text,silent)?
+    }
+    round
+}
+fn ollama_info(url: str, body: str) -> str needs { Http } fails { ProviderError, std.Malformed } {
+    let route = if body.is_empty() { "tags" } else { "show" }
+    let handle = start_http("$url/api/$route",body,["Content-Type: application/json"],15)?
+    defer Http.close(handle)
+    let data = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.zeroed(65536)
+    let status: i32 = 0
+    loop {
+        let n = Http.next(handle,mut buf.slice_mut(0,65536),mut status)
+        if n == -1 && status == 200 { return data.to_str()? }
+        if n < 0 || status >= 300 || data.len()+n.to_u64() > 4194304 { fail ProviderError { message: "Ollama discovery failed. Check server and model." } }
+        data.push_bytes(buf.view_of()[0..n.to_u64()])
+    }
+}

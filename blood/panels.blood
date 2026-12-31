@@ -1,0 +1,234 @@
+namespace habibi_blood
+
+struct Panel {
+    kind: str = ""
+    selected: u64 = 0
+    other: u64 = 0
+    offset: u64 = 0
+    second: bool = false
+    all: bool = false
+    query: str = ""
+    searching: bool = false
+    confirm: bool = false
+    error: str = ""
+    edit: SettingsForm = SettingsForm {}
+    manager: Manager = Manager {}
+    intent: str = ""
+    entries: Vec<PanelEntry> = []
+}
+struct PanelEntry { label: str, body: str, recent: bool = true }
+struct Inspection { context: Vec<PanelEntry> = [], calls: Vec<PanelEntry> = [] }
+fn call_entries(rows: Vec<ChatMessage>, archived: bool, mut out: Vec<PanelEntry>) {
+    let results: Map<str,u64> = Map.new()
+    let latest: u64 = 0
+    for i in 0..rows.len() {
+        if rows[i] is .User { latest = i }
+        if rows[i] is .Tool { id, .. } { results.insert(id.clone(),i) }
+    }
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        let .Assistant { reply } = rows[i] else { continue }
+        let j = reply.calls.len()
+        while j > 0 {
+            j -= 1
+            let call = reply.calls[j]
+            let status = "PENDING / INTERRUPTED"
+            let result = "No result recorded."
+            if results.get_view(call.id) is .Some(at) && rows[at] is .Tool { output, failed, .. } {
+                status = if failed { "ERROR / DENIED" } else { "OK" }
+                result = output.clone()
+            }
+            let body = "Tool: ${call.name}\nCall ID: ${call.id}\nStatus: $status\n\nARGUMENTS\n${std.json.encode_pretty(call.arguments)}\n\nRESULT (${result.len()} bytes)\n$result"
+            out.push(PanelEntry { label: "${call.name} [$status] ${call.id}", body, recent: !archived && i >= latest })
+        }
+    }
+}
+fn inspection(s: Session) -> Inspection {
+    let snapshot = Inspection {}
+    let conversation = context_size(s.history)
+    let skills = skill_context(s.skills)
+    let used = conversation+skills.len()+s.context.len()
+    let overview = "Model: ${s.target.backend.provider} / ${s.target.model}\nBudget usage: $used / ${s.limits.bytes} bytes\nConversation: $conversation bytes\nSkill context: ${skills.len()} bytes\nReferences: ${s.context.len()} bytes\nSystem prompt: ${s.target.backend.system.len()} bytes (outside budget)\n\nBytes are estimates. Native provider blocks are counted but hidden.\nCompacted tool history is in the Tool calls tab."
+    snapshot.context.push(PanelEntry { label: "Overview", body: overview })
+    snapshot.context.push(PanelEntry { label: "System prompt", body: s.target.backend.system.clone() })
+    snapshot.context.push(PanelEntry { label: "Skills (catalog + sticky)", body: "$skills\n${s.context}" })
+    let catalog = s.catalog.clone()
+    if s.prefs.codemode_enabled {
+        if (try code_definition()) is .Ok(item) { catalog.push(item) }
+    }
+    snapshot.context.push(PanelEntry { label: "Tool definitions", body: std.json.encode_pretty(catalog) })
+    for row in s.history {
+        let text = inspect_row(row)
+        snapshot.context.push(PanelEntry { label: fit_bar(text,80), body: text })
+    }
+    call_entries(s.history,false,mut snapshot.calls)
+    call_entries(s.audit,true,mut snapshot.calls)
+    snapshot
+}
+fn matching_rows(p: Panel, entries: Vec<PanelEntry>) -> Vec<u64> {
+    let query = std.text.ascii_lower_str(p.query)
+    let indices: Vec<u64> = []
+    for i in 0..entries.len() {
+        if p.second && !p.all && !entries[i].recent { continue }
+        if !query.is_empty() && !std.text.ascii_lower_str(entries[i].label).contains(query) && !std.text.ascii_lower_str(entries[i].body).contains(query) { continue }
+        indices.push(i)
+    }
+    indices
+}
+fn panel_key(mut e: Editor, k: Stroke) -> str {
+    let code = k.code.clone()
+    let text = if code == "text" { k.text.clone() } else { "" }
+    let kind = e.panel.kind.clone()
+    if kind == "mcp" { return manager_key(mut e.panel,k) }
+    if kind == "secret" { return secret_key(mut e.panel,k) }
+    if kind == "inspect" && e.panel.searching && (code == "enter" || code == "esc") {
+        e.panel.searching = false
+        return ""
+    }
+    if code == "esc" || code == "interrupt" || (kind == "inspect" && text == "q" && !e.panel.searching) {
+        e.panel = Panel {}
+        return ""
+    }
+    if kind == "settings" {
+        let edit = std.mem.replace(mut e.panel.edit,SettingsForm {})
+        if settings_key(mut e.panel,mut edit,k) {
+            e.changes = .Some(edit)
+            e.panel = Panel {}
+            return "/apply"
+        }
+        e.panel.edit = edit
+        return ""
+    }
+    if kind == "preview" {
+        if code == "f4" || text == "q" { e.panel = Panel {}; return "" }
+        if code == "tab" || text == "s" { e.panel.second = !e.panel.second; e.panel.offset = 0 }
+        if code == "left" && e.panel.selected > 0 { e.panel.selected -= 1; e.panel.offset = 0 }
+        if code == "right" && e.panel.selected+1 < e.pics.len() { e.panel.selected += 1; e.panel.offset = 0 }
+        if text == "c" { e.panel.intent = "copy"; return "/panel-action" }
+        e.panel.offset = page_offset(e.panel.offset,if code == "up" { "page-up" } else if code == "down" { "page-down" } else { code })
+        return ""
+    }
+    if kind == "resume" || e.panel.searching {
+        if code == "text" || code == "backspace" {
+            let query = e.panel.query.clone()
+            if code == "backspace" && !query.is_empty() { e.panel.query = query[0..std.text.prev_grapheme(query,query.len())].clone() }
+            if query.len()+text.len() <= 256 { e.panel.query.push(text) }
+            e.panel.selected = 0
+            e.panel.offset = 0
+            return ""
+        }
+        if kind == "resume" && code == "enter" {
+            let matches = matching_rows(e.panel,e.panel.entries)
+            if e.panel.selected < matches.len() {
+                let pick = matches[e.panel.selected]+1
+                e.panel = Panel {}
+                return "/resume $pick"
+            }
+        }
+    }
+    if kind == "inspect" {
+        if code == "tab" || code == "backtab" || code == "left" || code == "right" || text == "1" || text == "2" {
+            let second = if text == "1" || text == "2" { text == "2" } else { !e.panel.second }
+            if second != e.panel.second {
+                let old = e.panel.selected
+                e.panel.selected = e.panel.other
+                e.panel.other = old
+                e.panel.second = second
+            }
+            e.panel.offset = 0
+            e.panel.query = ""
+        }
+        if text == "/" { e.panel.searching = true }
+        if text == "c" { e.panel.query = ""; e.panel.selected = 0; e.panel.offset = 0 }
+        if text == "a" && e.panel.second { e.panel.all = !e.panel.all; e.panel.selected = 0; e.panel.offset = 0 }
+        if code == "home" { e.panel.selected = 0; e.panel.offset = 0 }
+        if code == "end" { e.panel.selected = 1000000000; e.panel.offset = 0 }
+    }
+    if code == "up" || text == "k" || (kind == "resume" && code == "wheel-up") {
+        if e.panel.selected > 0 { e.panel.selected -= 1 }
+        e.panel.offset = 0
+    } else if code == "down" || text == "j" || (kind == "resume" && code == "wheel-down") {
+        e.panel.selected += 1
+        e.panel.offset = 0
+    } else { e.panel.offset = page_offset(e.panel.offset,code) }
+    ""
+}
+fn draw_lines(lines: Vec<str>, top: u64, count: u64, selected: u64, width: u64) -> str {
+    let start = if selected >= count { selected+1-count } else { 0 }
+    let output = ""
+    for i in start..std.num.min<u64>(start+count,lines.len()) {
+        let style = if i == selected { "\x1b[30;46m▸ " } else { "  " }
+        output.push("\x1b[${top+i-start};2H$style${fit_bar(lines[i],width-4)}\x1b[0m")
+    }
+    output
+}
+fn scroll_body(text: str, mut offset: u64, top: u64, count: u64, width: u64) -> str {
+    let rows = wrap_rows(visible(text),width-2)
+    let last = if rows.len() > count { rows.len()-count } else { 0 }
+    offset = std.num.min<u64>(offset,last)
+    let output = ""
+    for i in offset..std.num.min<u64>(offset+count,rows.len()) { output.push("\x1b[${top+i-offset};2H${rows[i]}") }
+    output
+}
+fn browse_frame(mut p: Panel, entries: Vec<PanelEntry>, w: u64, h: u64) -> str {
+    let indices = matching_rows(p,entries)
+    let labels = [entries[i].label.clone() for i in indices]
+    let count = std.num.min<u64>(5,(h-3)/2)
+    let scope = if p.kind == "resume" { "Sessions for this folder" } else if !p.second { "[1 Context]   2 Tool calls" }
+        else if p.all { "1 Context   [2 Tool calls] · All" } else { "1 Context   [2 Tool calls] · Latest" }
+    let search = if p.searching || p.kind == "resume" { "Search: " } else { "Filter: " }
+    let title = fit_bar(" /${p.kind} · $scope · $search${p.query}",w)
+    let frame = "\x1b[H\x1b[1;36m$title\x1b[0m"
+    if indices.is_empty() { frame.push("\x1b[3;2HNo matches.") }
+    else {
+        p.selected = std.num.min<u64>(p.selected,indices.len()-1)
+        frame.push(draw_lines(labels,2,count,p.selected,w))
+        frame.push(scroll_body(entries[indices[p.selected]].body,mut p.offset,count+3,h-count-3,w))
+    }
+    let hint = if p.kind == "resume" { "↑/↓ select · Enter resume · PgUp/PgDn preview · Esc cancel" }
+        else { "Tab switch · ↑/↓ select · / search · c clear · a all · PgUp/PgDn · Esc close" }
+    frame.push("\x1b[${h};1H\x1b[2m${fit_bar(hint,w)}\x1b[0m")
+    frame
+}
+fn panel_frame(mut e: Editor, size: std.sys.Winsize, w: u64, h: u64) -> str {
+    let kind = e.panel.kind.clone()
+    let frame = "\x1b[?25l\x1b[r\x1b[2J\x1b[H"
+    if !e.pics.is_empty() { frame.push(clear_gallery()) }
+    if kind == "mcp" { frame.push(manager_frame(e.panel,w,h)) }
+    else if kind == "secret" {
+        let labels = [item.label.clone() for item in e.panel.entries]
+        if labels.is_empty() { labels.push("No secrets stored.") }
+        frame.push("\x1b[1;36m Private secrets · names only\x1b[0m")
+        frame.push(draw_lines(labels,2,h-3,e.panel.selected,w))
+        let hint = if e.panel.confirm { "Forget this secret? y confirm · n cancel" } else { "↑/↓ select · Enter open · d delete · Esc close" }
+        frame.push("\x1b[${h-1};1H${fit_bar(e.panel.error,w)}\x1b[${h};1H${fit_bar(hint,w)}")
+    } else if kind == "settings" {
+        if e.panel.confirm {
+            let warning = "Confirm YOLO — dangerous\nALL tools will be auto-approved here and in future new sessions in any directory.\nShell commands run unsandboxed with your filesystem and network access. Commands can destroy data.\nEnter again to confirm. Esc cancels without saving."
+            let offset: u64 = 0
+            return "$frame\x1b[33m${scroll_body(warning,mut offset,1,h,w)}\x1b[0m"
+        }
+        let mode = if e.panel.edit.model_only { "Model" } else { "Settings" }
+        let head = fit_bar(" $mode · ${e.panel.edit.provider} · Ctrl-N/P choose model · Ctrl-D default",w)
+        frame.push("\x1b[1;36m$head\x1b[0m")
+        frame.push(draw_lines(form_rows(e.panel.edit),2,h-3,e.panel.selected,w))
+        let hint = fit_bar("Tab/↑/↓ field · Space/←/→ toggle · Ctrl-U clear · Enter save · Esc cancel",w)
+        frame.push("\x1b[${h-1};1H\x1b[33m${fit_bar(e.panel.error,w)}\x1b[0m\x1b[${h};1H$hint")
+    } else if kind == "inspect" {
+        if e.panel.second { frame.push(browse_frame(mut e.panel,e.snapshot.calls,w,h)) }
+        else { frame.push(browse_frame(mut e.panel,e.snapshot.context,w,h)) }
+    } else if kind == "resume" {
+        let entries = std.mem.take(mut e.panel.entries)
+        frame.push(browse_frame(mut e.panel,entries,w,h))
+        e.panel.entries = entries
+    } else if kind == "preview" && e.panel.selected < e.pics.len() {
+        frame.push(picture_frame(e.pics[e.panel.selected],e.panel.selected,w,h,e.panel.second,e.panel.offset,size))
+        if !e.panel.error.is_empty() { frame.push("\x1b[1;20H${fit_bar(e.panel.error,w-20)}") }
+    } else if e.details {
+        frame.push("\x1b[1;33m${fit_bar(" Proposed tool arguments · PgUp/PgDn scroll · F2 close · Esc interrupt",w)}\x1b[0m")
+        frame.push(scroll_body(e.pending,mut e.detail_offset,2,h-2,w))
+        frame.push("\x1b[${h};1H${fit_bar("y allow once · n deny · Esc interrupt",w)}")
+    }
+    frame
+}

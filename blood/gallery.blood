@@ -1,0 +1,73 @@
+namespace habibi_blood
+service Clipboard { fn copy(text: str) -> bool; }
+layer SystemClipboard: Clipboard needs { std.sys.Env, std.sys.Process } {
+    fn copy(text: str) -> bool { private_copy(text) ?? false }
+}
+fn copy_preview(mut e: Editor) needs { Clipboard } {
+    if e.panel.selected >= e.pics.len() { return }
+    e.panel.error = if Clipboard.copy(e.pics[e.panel.selected].source) { "Source copied." } else { "Clipboard unavailable." }
+}
+struct Picture { packet: str, source: str, pixels_w: u64, pixels_h: u64 }
+fn cache_picture(mut dest: Vec<Picture>, packet: str, source: str, pixels_w: u64, pixels_h: u64) {
+    let size = packet.len()+source.len()
+    if pixels_w == 0 || pixels_h == 0 || size > 16777216 || packet.is_empty() { return }
+    for pic in dest { size += pic.packet.len()+pic.source.len() }
+    let start: u64 = 0
+    while dest.len()-start >= 8 || size > 16777216 {
+        let old = dest[start]
+        size -= old.packet.len()+old.source.len()
+        start += 1
+    }
+    if start > 0 { dest.drop_front(start) }
+    dest.push(Picture { packet: packet.clone(), source: visible(source), pixels_w: pixels_w, pixels_h: pixels_h })
+}
+fn transfer_gallery(mut dest: Vec<Picture>, mut from_pics: Vec<Picture>) {
+    for pic in from_pics { cache_picture(mut dest,pic.packet,pic.source,pic.pixels_w,pic.pixels_h) }
+    from_pics.clear()
+}
+fn clear_gallery() -> str {
+    let out = ""
+    for i in 0..8 { out.push("\x1b_Ga=d,d=I,i=${2713000+i},q=2;\x1b\\") }
+    out
+}
+fn place_picture(pic: Picture, index: u64, x: u64, y: u64, box_w: u64, box_h: u64, screen: std.sys.Winsize) -> str {
+    // Convert pixel aspect to columns per row. Many PTYs omit pixel metrics.
+    let measured = screen.x_pixels > 0 && screen.y_pixels > 0 && screen.cols > 0 && screen.rows > 0
+    let cw: u64 = if measured { screen.x_pixels.to_u64()*screen.rows.to_u64() } else { 1 }
+    let ch: u64 = if measured { screen.y_pixels.to_u64()*screen.cols.to_u64() } else { 2 }
+    let a = pic.pixels_w*ch
+    let b = pic.pixels_h*cw
+    let w = box_w
+    let h = box_h
+    if a*box_h > b*box_w { h = (box_w*b+a/2)/a } else { w = (box_h*a+b/2)/b }
+    if w == 0 { w = 1 }
+    if h == 0 { h = 1 }
+    let sized = pic.packet.replace("a=T,f=100,q=2,","a=T,f=100,q=2,C=1,i=${2713000+index},c=$w,r=$h,")
+    "\x1b[${y+(box_h-h)/2};${x+(box_w-w)/2}H$sized"
+}
+fn picture_frame(pic: Picture, index: u64, width: u64, height: u64, source: bool, offset: u64, screen: std.sys.Winsize) -> str {
+    let label = if source { "Source" } else { "Preview" }
+    let frame = "${clear_gallery()}\x1b[2J\x1b[H\x1b[1;38;5;80m $label #${index+1}\x1b[0m"
+    if source {
+        let rows = wrap_rows(pic.source,width-2)
+        let start = if rows.len()+2 <= height { 0 } else if offset > rows.len()+2-height { rows.len()+2-height } else { offset }
+        let i = start
+        while i < rows.len() && i-start < height-2 {
+            frame.push("\x1b[${2+i-start};2H${rows[i]}")
+            i += 1
+        }
+    } else { frame.push(place_picture(pic,index,2,2,width-2,height-2,screen)) }
+    let help = if width > 62 { " Tab preview/source   Left/Right   c copy source   Esc close" } else if width > 48 { " Tab preview/source   Left/Right   Esc close" } else { " Esc close" }
+    frame.push("\x1b[${height};1H$help")
+    frame
+}
+fn hit_picture(seq: str, height: u64, count: u64) -> u64 {
+    if !seq.starts_with("<0;") || !seq.ends_with("M") || seq.len() < 7 { return 8 }
+    let parts = seq[3..seq.len()-1].clone().split(";")
+    if parts.len() != 2 { return 8 }
+    let x = std.num.parse_u64(parts[0]) ?? 0
+    let y = std.num.parse_u64(parts[1]) ?? 0
+    if x < 2 || y >= height || y < height-4 || (x-2)%15 >= 14 { return 8 }
+    let index = (x-2)/15
+    if index < count { index } else { 8 }
+}

@@ -1,0 +1,196 @@
+namespace habibi_blood
+struct Screen {
+    enabled: bool, width: u64, height: u64, label: str, stats: str, prefs: Preferences = Preferences {}
+    used: u64 = 0
+    budget: u64 = 1048576
+    scroll: u64 = 0
+    rows: u64 = 0
+    cached: Vec<str> = []
+    strip: u64 = 0
+    last: u64 = 0
+    ram_at: u64 = 0
+    ram: str = "RAM n/a"
+    activity: str = "Thinking"
+    queued: str = ""
+    graphics: bool = false
+}
+fn screen() -> Screen { Screen { enabled: false, width: 0, height: 0, label: "", stats: "" } }
+fn enter_screen(mut e: Editor, active: bool) -> bool needs { std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    if !active { return false }
+    let size = try { std.os.term_winsize(1)? } catch { std.os.Errno { .. } => { return false } }
+    if size.rows < 9 || size.cols < 32 { return false }
+    std.sys.Stdio.write_out("\x1b[?1049h\x1b[2J\x1b[H\x1b[?1000h\x1b[?1006h\x1b[>1u")?
+    e.ui.enabled = true
+    true
+}
+fn exit_screen(active: bool) needs { std.sys.Stdio } {
+    if active { restore_display("${clear_gallery()}\x1b[r\x1b[0m\x1b[?25h\x1b[?2004l\x1b[<u\x1b[?1000l\x1b[?1006l\x1b[?1049l") }
+}
+fn fit_bar(text: str, width: u64) -> str {
+    let line = visible(text).replace("\n"," ").replace("\t"," ")
+    let pos: u64 = 0
+    let used: u64 = 0
+    while pos < line.len() {
+        let end = std.text.next_grapheme(line,pos)
+        used += std.text.str_width(line[pos..end])
+        if used > width { break }
+        pos = end
+    }
+    line[0..pos].clone()
+}
+struct Wrapped { lines: Vec<str> = [], row: u64 = 0, col: u64 = 0 }
+fn wrap_draft(d: Draft, width: u64) -> Wrapped {
+    let out = Wrapped {}
+    let line = ""
+    let col: u64 = 0
+    let i: u64 = 0
+    loop {
+        let end = i == d.text.len()
+        let next = if end { i } else { std.text.next_grapheme(d.text,i) }
+        let ch = d.text[i..next].clone().replace("\t","    ")
+        let cells = std.text.str_width(ch)
+        let soft = col == width
+        if soft || (col+cells > width && ch != "\n") { out.lines.push(std.mem.take(mut line)); col = 0 }
+        if i == d.pos { out.row = out.lines.len(); out.col = col }
+        if end { break }
+        if ch == "\n" { if !soft { out.lines.push(std.mem.take(mut line)) }; col = 0 }
+        else { line.push(ch); col += cells }
+        i = next
+    }
+    out.lines.push(line)
+    out
+}
+priv fn status_line(ui: Screen, busy: bool, approval: bool) -> str {
+    let parts: Vec<str> = []
+    if ui.prefs.yolo { parts.push("YOLO: ALL tools auto-approved") }
+    if approval { parts.push("Ctrl-Y yes · Ctrl-N no · F2 inspect") }
+    else if busy { parts.push("Esc/Ctrl-C cancel") }
+    else if ui.prefs.status_activity { parts.push("Ready") }
+    if !ui.queued.is_empty() { parts.push(ui.queued.clone()) }
+    if !ui.stats.is_empty() { parts.push(ui.stats.clone()) }
+    if ui.prefs.status_model { parts.push(ui.label.clone()) }
+    if ui.prefs.status_ram { parts.push(ui.ram.clone()) }
+    if ui.prefs.status_context && ui.budget > 0 {
+        let tenth = ui.used*1000/ui.budget
+        parts.push("Context ${tenth/10}.${tenth%10}% (${ui.used}/${ui.budget} B)")
+    }
+    if ui.prefs.status_hints { parts.push("Enter steer · Alt-Enter follow-up · Ctrl-Enter newline · Esc stop") }
+    visible(std.text.join(parts," · ")).replace("\n"," ").replace("\t"," ")
+}
+fn ball(frame: u64) -> str {
+    let i = frame%10
+    let n = if i > 5 { 10-i } else { i }
+    "${"     "[0..n]}●${"     "[n..5]}"
+}
+fn edge(w: u64, title: str, bottom: bool) -> str {
+    let text = fit_bar(title,w-2)
+    let border = if bottom { "└" } else { "┌" }
+    border.push(text)
+    for i in std.text.str_width(text)..w-2 { border.push("─") }
+    border.push(if bottom { "┘" } else { "┐" })
+    border
+}
+fn compose_frame(mut e: Editor, size: std.sys.Winsize, busy: bool) -> str {
+    let h = e.ui.height
+    let w = e.ui.width
+    let draft = wrap_draft(e.draft,w-2)
+    let height = std.num.min<u64>(draft.lines.len(),std.num.min<u64>(6,h/2-2))
+    let start = if draft.row >= height { draft.row+1-height } else { 0 }
+    let options = suggestions(e)
+    let count = std.num.min<u64>(options.len(),h-height-6)
+    let first = if e.choice >= count { e.choice+1-count } else { 0 }
+    let prompt = h-3-height
+    let bottom = prompt-count-1
+    let strip: u64 = if !e.pics.is_empty() && bottom >= 9 && e.ui.scroll == 0 { 4 } else { 0 }
+    let room = bottom-strip-2
+    let mut_frame = "\x1b[?25l\x1b[r\x1b[H"
+    let label = if e.ui.prefs.status_model { " habibi · ${e.ui.label} " } else { " habibi " }
+    mut_frame.push(edge(w,label,false))
+    if e.ui.cached.is_empty() { e.ui.cached = wrap_rows(std.text.join(e.log,""),w-6) }
+    let rows = wrap_rows(e.live_text,w-6)
+    let base = e.ui.cached.len()
+    let total = base+rows.len()
+    if e.ui.scroll > 0 && total > e.ui.rows { e.ui.scroll += total-e.ui.rows }
+    e.ui.rows = total
+    let max_scroll = if total > room { total-room } else { 0 }
+    e.ui.scroll = std.num.min<u64>(max_scroll,e.ui.scroll)
+    let at = max_scroll-e.ui.scroll
+    let paint = painter(true)
+    for i in 0..at {
+        let fence = if i < base { e.ui.cached[i].starts_with("```") } else { rows[i-base].starts_with("```") }
+        if fence { paint.code = !paint.code }
+    }
+    for i in 0..bottom-2 {
+        mut_frame.push("\x1b[${i+2};1H\x1b[2K│")
+        if i < room && at+i < total {
+            if at+i < base { mut_frame.push(paint_line(mut paint,e.ui.cached[at+i])) }
+            else { mut_frame.push(paint_line(mut paint,rows[at+i-base])) }
+        }
+        mut_frame.push("\x1b[0m\x1b[${i+2};${w}H│")
+    }
+    let scroll = if e.ui.scroll > 0 { " ↑ ${e.ui.scroll} " } else { "" }
+    mut_frame.push("\x1b[${bottom};1H${edge(w,scroll,true)}")
+    for i in first..first+count {
+        let prefix = if i == e.choice { "\x1b[30;46m▸" } else { "\x1b[90m " }
+        let line = fit_bar(" ${options[i].command}  ${options[i].description}",w-1)
+        mut_frame.push("\x1b[${bottom+1+i-first};1H\x1b[2K$prefix$line\x1b[0m")
+    }
+    let approval = !e.pending.is_empty()
+    let title = if approval { "Approval required · Ctrl-Y/Ctrl-N · F2 inspect" } else if busy { " ${ball(e.ui.last/100000000)} ${e.ui.activity} " } else { "Prompt · Enter submit · Alt-Enter follow-up" }
+    let color = if approval { "\x1b[33m" } else if busy { "\x1b[36m" } else { "\x1b[0m" }
+    mut_frame.push("\x1b[${prompt};1H$color${edge(w,title,false)}")
+    for i in 0..height {
+        mut_frame.push("\x1b[${prompt+1+i};1H\x1b[2K│\x1b[0m${draft.lines[start+i]}$color\x1b[${prompt+1+i};${w}H│")
+    }
+    mut_frame.push("\x1b[${h-2};1H${edge(w,"",true)}\x1b[0m")
+    let footer = wrap_rows(status_line(e.ui,busy,approval),w-1)
+    let tone = if e.ui.prefs.yolo { "33" } else { "36" }
+    for i in 0..2 {
+        mut_frame.push("\x1b[${h-1+i};1H\x1b[2K")
+        if i < footer.len() { mut_frame.push("\x1b[${tone}m${footer[i]}\x1b[0m") }
+    }
+    if e.ui.graphics && (strip == 0 || e.ui.strip != bottom) { mut_frame.push(clear_gallery()); e.ui.graphics = false }
+    e.ui.strip = if strip > 0 { bottom } else { 0 }
+    if strip > 0 && !e.ui.graphics {
+        for n in 0..std.num.min<u64>(e.pics.len(),(w-2)/15) { mut_frame.push(place_picture(e.pics[n],n,2+15*n,bottom-strip,14,strip,size)) }
+        e.ui.graphics = true
+    }
+    mut_frame.push("\x1b[${prompt+1+draft.row-start};${2+draft.col}H\x1b[?25h")
+    mut_frame
+}
+fn draw_editor(mut e: Editor, busy: bool) needs { std.sys.Stdio, std.os.Libc, TerminalReports } fails { std.sys.IoError } {
+    let size = try { std.os.term_winsize(1)? } catch { std.os.Errno { .. } => { return } }
+    let now = std.perf.now_ns()
+    let resized = e.ui.width != size.cols.to_u64() || e.ui.height != size.rows.to_u64()
+    let overlay = !e.panel.kind.is_empty() || e.details
+    if !e.dirty && !resized && (overlay || !e.ui.enabled || now-e.ui.last < (if busy && e.pending.is_empty() { 100000000u64 } else { 1000000000u64 })) { return }
+    e.dirty = false
+    e.ui.last = now
+    if resized { e.ui.graphics = false; e.ui.cached.clear() }
+    e.ui.width = size.cols.to_u64()
+    e.ui.height = size.rows.to_u64()
+    if overlay {
+        e.ui.graphics = false
+        std.sys.Stdio.write_out(panel_frame(mut e,size,if size.cols < 20 { 80 } else { size.cols.to_u64() },if size.rows < 9 { 24 } else { size.rows.to_u64() }))?
+        return
+    }
+    if !e.ui.enabled || e.ui.width < 20 || e.ui.height < 9 {
+        if !busy || !e.draft.text.is_empty() { std.sys.Stdio.write_out("\r\x1b[2K❯ ${visible(e.draft.text).replace("\n","↵")}")? }
+        return
+    }
+    if e.ui.prefs.status_ram && now-e.ui.ram_at >= 1000000000 {
+        let rss = TerminalReports.memory()*10/1048576
+        if rss > 0 { e.ui.ram = "RAM ${rss/10}.${rss%10} MiB" }
+        e.ui.ram_at = now
+    }
+    std.sys.Stdio.write_out(compose_frame(mut e,size,busy))?
+}
+test "status labels fit terminal cells" {
+    assert fit_bar("a界b",2) == "a" && fit_bar("a界b",3) == "a界"
+    assert fit_bar("a\x1b\nb",5) == "a b"
+}
+test "multiline composer wraps wide characters and exact-width newlines once" {
+    let wrapped = wrap_draft(Draft { text: "a界\nbc四", pos: 7 },3)
+    assert std.text.join(wrapped.lines,"/") == "a界/bc/四"
+    assert wrapped.row == 2 && wrapped.col == 0
+}

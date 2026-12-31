@@ -1,0 +1,69 @@
+namespace habibi_blood
+
+// The agent, inspector and persistence layer share this vocabulary. Only an AI
+// adapter interprets `native` (opaque provider state for subsequent requests).
+pub enum ChatMessage {
+    User { text: str, images: Vec<str> },
+    Assistant { reply: Round },
+    Tool { id: str, name: str, output: str, failed: bool, images: Vec<Attachment> },
+}
+pub struct Round { text: str, calls: Vec<SavedCall>, native: Vec<std.json.Value> }
+@derive(std.Json)
+pub struct SavedCall { id: str, name: str, arguments: std.json.Value }
+@derive(std.Json)
+pub struct ToolSpec { name: str, description: str, parameters: std.json.Value }
+pub struct ModelTarget { backend: Backend, model: str }
+pub struct ModelChoice { slug: str, display_name: str }
+pub struct AiRequest {
+    target: ModelTarget
+    messages: Vec<ChatMessage>
+    tools: Vec<ToolSpec>
+}
+@derive(Copy, std.Eq)
+enum RequestKind { Chat, Summary }
+pub service Ai {
+    fn models(backend: Backend) -> Vec<ModelChoice> fails { ProviderError };
+    fn complete(input: AiRequest, mut stream: RunStream) -> Round fails { ProviderError };
+    fn summarize(target: ModelTarget, messages: Vec<ChatMessage>, mut stream: RunStream) -> str fails { ProviderError };
+}
+pub layer NativeAi: Ai needs { Accounts, Http, RunEvents, std.sys.Clock, std.sys.Random } {
+    fn models(backend: Backend) -> Vec<ModelChoice> fails { ProviderError } {
+        if backend.provider == "claude" { return plain_models(bundled("claude")) }
+        let state = Listing { body: std.bytes.Bytes.new() }
+        defer clear_listing(mut state)
+        try {
+            loop {
+                if read_listing(mut state,backend.provider,backend.url)? is .Some(items) { return items }
+            }
+        } catch {
+            ProviderError { message } => { fail ProviderError { message } },
+            _ => { fail ProviderError { message: "Invalid model list. Check server and account access." } }
+        }
+    }
+    fn complete(input: AiRequest, mut stream: RunStream) -> Round fails { ProviderError } {
+        infer(input.target,input.messages,input.tools,.Chat,mut stream)?
+    }
+    fn summarize(target: ModelTarget, messages: Vec<ChatMessage>, mut stream: RunStream) -> str fails { ProviderError } {
+        let reply = infer(target,messages,[],.Summary,mut stream)?
+        if !reply.calls.is_empty() || reply.text.trim().is_empty() { fail ProviderError { message: "Invalid summary" } }
+        reply.text
+    }
+}
+priv fn infer(target: ModelTarget, messages: Vec<ChatMessage>, tools: Vec<ToolSpec>, kind: RequestKind, mut stream: RunStream) -> Round
+    needs { Accounts, Http, RunEvents, std.sys.Clock, std.sys.Random } fails { ProviderError } {
+    let provider = provider_label(target.backend.provider)
+    try {
+        let vision = false
+        let body = request(target,messages,tools,kind,mut vision)
+        if vision && !model_vision(target.backend.url,target.model)? {
+            fail ProviderError { message: "Ollama model does not report vision support. Select a vision-capable model." }
+        }
+        stream_completion(target.backend,mut stream,body,kind == .Summary)?
+    } catch {
+        ProviderError { message } => { fail ProviderError { message } },
+        IncompleteReply { .. } => { fail ProviderError { message: "Incomplete $provider response" } },
+        std.os.Errno { .. } => { fail ProviderError { message: "Unable to assign tool identifiers" } },
+        _ => { fail ProviderError { message: "Invalid $provider response" } }
+    }
+}
+fn user_message(text: str) -> ChatMessage { .User { text: text.clone(), images: [] } }

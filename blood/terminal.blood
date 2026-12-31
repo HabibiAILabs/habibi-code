@@ -1,0 +1,33 @@
+namespace habibi_blood
+// Best effort only during terminal teardown, including after a broken pipe.
+fn restore_display(sequence: str) needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out(sequence)).is_err() { std.sys.Stdio.eprintln("Could not restore the terminal display.") }
+}
+fn input(mut pending: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while !pending.contains("\n") {
+        if std.sys.Stdio.read_in(mut buf)? == 0 { return "/quit" }
+        if buf.len() > 262144 { fail std.Malformed { at: 0 } }
+        if buf.view_of()[buf.len()-1] == 10 { pending.push(buf.to_str()?) }
+    }
+    let i = pending.find("\n") ?? 0
+    let line = pending[0..i].trim()
+    pending = pending[i+1..pending.len()].clone()
+    line
+}
+fn visible(s: str) -> str {
+    let output = ""
+    for c in s.chars() {
+        if c == 10 || c == 9 || (c >= 32 && (c < 127 || c >= 160)) { std.text.push_char(mut output,c) }
+    }
+    output
+}
+fn banner(label: str, tty: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let name = visible(label)
+    if tty { std.sys.Stdio.write_out("\n  \x1b[1;38;2;255;105;130m◆  habibi\x1b[0m  /  $name\n  \x1b[2mPgUp/PgDn scroll   /image PATH   /help   /quit\x1b[0m\n")? }
+    else { std.sys.Stdio.write_out("Habibi Blood · $name · /help\n")? }
+}
+fn cue(tty: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if tty { std.sys.Stdio.write_out("\n\x1b[1;38;2;90;219;198m  ❯ \x1b[0m")? }
+    else { std.sys.Stdio.write_out("\n› ")? }
+}

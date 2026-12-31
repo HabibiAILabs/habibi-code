@@ -1,0 +1,120 @@
+namespace habibi_blood
+
+// No host services in these layers. A test cannot accidentally use the real
+// network, terminal, credentials, subprocesses or workspace.
+layer ScriptedAi: Ai {
+    fn models(backend: Backend) -> Vec<ModelChoice> { plain_models(["fixture"]) }
+    fn complete(input: AiRequest, mut stream: RunStream) -> Round fails { ProviderError } {
+        if input.tools.len() != 2 || input.tools[0].name != "read" { fail ProviderError { message: "Wrong catalog" } }
+        if input.messages.len() == 1 {
+            let call = SavedCall { id: "test", name: "read", arguments: input.tools[0].parameters.clone() }
+            return Round { text: "", calls: [call], native: [] }
+        }
+        if input.messages.len() == 3 && input.messages[2] is .Tool { id, output, failed, .. } {
+            if id != "test" || (failed && !output.starts_with("Denied")) { fail ProviderError { message: "Wrong result" } }
+            return Round { text: output.clone(), calls: [], native: [] }
+        }
+        fail ProviderError { message: "Unexpected history" }
+    }
+    fn summarize(target: ModelTarget, messages: Vec<ChatMessage>, mut stream: RunStream) -> str { "summary" }
+}
+layer FakeHost(allow: bool): ToolHost, RunEvents, CodeMode {
+    fn checkpoint(mut stream: RunStream, session: Session) {}
+    fn open() -> Script { Script { handle: 0 } }
+    fn advance(script: Script, input: str) -> ScriptAction { .Done { output: "fixture", failed: false } }
+    fn close(move script: Script) { match move script { Script { .. } => () } }
+    fn catalog(access: ToolAccess, mut stream: RunStream) -> Vec<ToolSpec> {
+        [ToolSpec { name: "read", description: "fixture", parameters: .Null }]
+    }
+    fn execute(calls: Vec<SavedCall>, access: ToolAccess, mut stream: RunStream) -> Vec<ToolResult> {
+        stream.q.lines.push("executed")
+        [ToolResult { output: "file content", failed: false }]
+    }
+    fn approve(mut stream: RunStream, call: SavedCall) -> bool {
+        stream.q.lines.push("asked")
+        allow
+    }
+    fn begin(mut stream: RunStream) {}
+    fn end(mut stream: RunStream) {}
+    fn poll(mut stream: RunStream, steer: bool) {}
+    fn publish(mut stream: RunStream, event: RunEvent) {
+        if event is .Started { stream.q.lines.push("started") }
+        if event is .Finished { stream.q.lines.push("finished") }
+    }
+}
+test "agent gates execution independently of the AI and publishes ordered events" {
+    for decision in ["deny","allow","headless","yolo"] {
+        provide { ScriptedAi, FakeHost(decision == "allow") } {
+            let policy: Policy = if decision == "headless" { .Deny } else if decision == "yolo" { .AutoApprove } else { .Ask }
+            let target = ModelTarget { backend: Backend {}, model: "fixture" }
+            let session = Session { target, skills: Skills { loaded: Map.new() }, limits: Limits { turns: 2 } }
+            let stream = RunStream { session: "test", socket: "", rpc: false, listener: .None, q: new_queue(), paint: painter(false) }
+            let run = try turn(mut session,mut stream,user_message("read"),policy)
+            let events = std.text.join(stream.q.lines,",")
+            match move stream {
+                RunStream { listener, .. } => match move listener {
+                    .Some(fd) => { let _ = std.os.into_raw(move fd) },
+                    .None => (),
+                }
+            }
+            assert run.is_ok() && session.history.len() == 4
+            if decision == "allow" { assert events == "asked,started,executed,finished" }
+            if decision == "deny" { assert events == "asked,started,finished" }
+            if decision == "yolo" { assert events == "started,executed,finished" }
+            if decision == "headless" { assert events == "started,finished" }
+        }
+    }
+}
+test "partial bodies and duplicate tool IDs cannot reach the agent" {
+    provide { std.sys.Random.Fixed } {
+        let s = completion()
+        assert stream_line(mut s,"ollama",r#"{"message":{"role":"assistant","content":"Hi "},"done":false}"#)? == "Hi "
+        let partial = try { finish_round(s,"ollama")?; false } catch { IncompleteReply { .. } => true, _ => ? }
+        assert partial
+        stream_line(mut s,"ollama",r#"{"message":{"role":"assistant","content":"界"},"done":true}"#)?
+        assert finish_round(s,"ollama")?.text == "Hi 界"
+        let block = r#"{"type":"function_call","name":"read","call_id":"dup","arguments":"{}"}"#
+        s.blocks = [block.clone(),block.clone()]
+        let invalid = try { finish_round(s,"codex")?; false } catch { IncompleteReply { .. } => true, _ => ? }
+        assert invalid
+    }
+}
+
+// Deliberately refuse the journal commit: a failed write must leave the entire
+// history available to the next request. No transport or filesystem is wired.
+layer TestStore(refuse: bool): SessionStore {
+    fn open(path: str, resume: bool, mut session: Session, mut id: str) -> Journal {
+        Journal { path: path.clone(), lock: .None }
+    }
+    fn append(journal: Journal, change: JournalChange) fails { ProviderError } {
+        if refuse || !(change is .Summary) { fail ProviderError { message: "fixture write failure" } }
+    }
+    fn close(move journal: Journal) {
+        match move journal {
+            Journal { lock, .. } => match move lock {
+                .None => (), .Some(fd) => { let _ = std.os.into_raw(move fd) },
+            }
+        }
+    }
+}
+test "compaction only replaces history after the session store commits" {
+    for refuse in [true,false] {
+        provide { ScriptedAi, TestStore(refuse) } {
+            let target = ModelTarget { backend: Backend {}, model: "fixture" }
+            let session = Session { target, skills: Skills { loaded: Map.new() }, limits: Limits {} }
+            for i in 0..10 { session.history.push(user_message("old content")) }
+            let id = "test"
+            let journal = SessionStore.open("test.jsonl",false,mut session,mut id)?
+            let stream = RunStream { session: id, socket: "", rpc: false, listener: .None, q: new_queue(), paint: painter(false) }
+            let result = try compact_context(mut session,mut stream,journal)
+            SessionStore.close(move journal)
+            match move stream {
+                RunStream { listener, .. } => match move listener {
+                    .Some(fd) => { let _ = std.os.into_raw(move fd) }, .None => (),
+                }
+            }
+            assert result.is_err() == refuse
+            assert session.history.len() == (if refuse { 10 } else { 1 })
+        }
+    }
+}

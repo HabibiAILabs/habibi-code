@@ -1,0 +1,113 @@
+namespace habibi_blood
+
+extern service TerminalSys {
+    fn pid() -> i32 = "getpid";
+    fn rss() -> u64 = "hb_terminal_rss";
+    fn token(mut dest: [u8]) -> i32 = "hb_terminal_take_token";
+    fn journal(fd: i32, mut dest: [u8]) -> i32 = "hb_terminal_journal";
+    fn watch() = "hb_terminal_watch";
+    fn continued() -> i32 = "hb_terminal_continued";
+}
+@derive(Copy, std.Eq)
+enum Activity { Idle, Thinking, Responding, Tool, Compacting, Permission, Login, Done, Error }
+service TerminalReports {
+    fn initialize() fails { ProviderError };
+    fn status(activity: Activity);
+    fn attach(journal: Journal);
+    fn refresh();
+    fn memory() -> u64;
+    fn clear();
+}
+struct Reports { token: str = "", path: str = "", enabled: bool = false, last: Option<Activity> = .None }
+layer RexReports: TerminalReports needs { TerminalSys, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let state: std.sync.Shared<std.sync.Mutex<Reports>> = std.sync.Shared.new_mutex<Reports>(Reports {})
+    fn initialize() fails { ProviderError } {
+        let bytes = std.bytes.Bytes.zeroed(64)
+        let n = TerminalSys.token(mut bytes.slice_mut(0,64))
+        if n < 0 { fail ProviderError { message: "Cannot clear terminal token from child environment" } }
+        if !std.sys.Stdio.is_tty(1) { return }
+        let status = std.sys.Env.var("HABIBI_NO_PROGRAM_STATUS") ?? ""
+        let resume = std.sys.Env.var("HABIBI_NO_PROGRAM_RESUME") ?? ""
+        let token = std.text.from_utf8_lossy(bytes.view_of()[0..n.to_u64()])
+        std.sync.Shared.with_mutex<Reports,()>(state, |mut r: Reports| {
+            r.enabled = status != "1"
+            if resume != "1" && valid_token(token) {
+                r.token = token.clone()
+                TerminalSys.watch()
+            }
+        })
+    }
+    fn status(activity: Activity) {
+        std.sync.Shared.with_mutex<Reports,()>(state, |mut r: Reports| {
+            if r.enabled && r.last != .Some(activity) {
+                r.last = .Some(activity)
+                if (try std.sys.Stdio.write_out(status_osc(activity))).is_err() { r.enabled = false }
+            }
+        })
+    }
+    fn attach(journal: Journal) {
+        let path = resume_path(journal)
+        std.sync.Shared.with_mutex<Reports,()>(state, |mut r: Reports| {
+            r.path = path.clone()
+            write_resume(mut r)
+        })
+    }
+    fn refresh() {
+        if TerminalSys.continued() != 0 {
+            std.sync.Shared.with_mutex<Reports,()>(state, |mut r: Reports| { write_resume(mut r) })
+        }
+    }
+    fn memory() -> u64 { TerminalSys.rss() }
+    fn clear() {
+        std.sync.Shared.with_mutex<Reports,()>(state, |mut r: Reports| {
+            r.path = ""
+            write_resume(mut r)
+        })
+    }
+}
+fn status_osc(activity: Activity) -> str {
+    let item = match activity {
+        .Idle => ("idle","","Ready"),
+        .Thinking => ("working","","Thinking"),
+        .Responding => ("working","","Responding"),
+        .Tool => ("working","","Executing a tool"),
+        .Compacting => ("working","","Compacting context"),
+        .Permission => ("blocked",":kind=permission","Tool approval required"),
+        .Login => ("blocked",":kind=auth","Complete subscription login"),
+        .Done => ("done","","Finished"),
+        .Error => ("error","","Stopped with an error"),
+    }
+    "\x1b]7501;state=${item.0}:id=habibi:app=habibi${item.1}:msg=${std.enc.base64_str(item.2,.Standard)}\x1b\\"
+}
+fn valid_token(token: str) -> bool {
+    if token.len() < 22 || token.len() > 64 { return false }
+    for c in token.chars() {
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 95) { return false }
+    }
+    true
+}
+fn resume_path(journal: Journal) -> str needs { TerminalSys } {
+    let .Some(fd) = journal.lock else { return "" }
+    let data = std.bytes.Bytes.zeroed(2048)
+    let n = TerminalSys.journal(fd.borrow().raw_fd(),mut data.slice_mut(0,2048))
+    let path = std.text.from_utf8_lossy(data.view_of()[0..n.to_u64()])
+    if !path.starts_with("/") || !path.ends_with(".jsonl") || path.contains("�") { return "" }
+    for c in path.chars() { if c < 32 || (c >= 127 && c < 160) { return "" } }
+    path
+}
+fn signed_osc(token: str, body: str) -> str {
+    let mac = std.enc.hex_32(std.crypto.sha256("$body:$token"))
+    "\x1b]7577;$body:mac=$mac\x1b\\"
+}
+fn write_resume(mut r: Reports) needs { TerminalSys, std.sys.Clock, std.sys.Stdio } {
+    if r.token.is_empty() { return }
+    let prefix = "pid=${TerminalSys.pid()}:time=${epoch()}"
+    let args = [std.enc.base64_str(arg,.Standard) for arg in ["habibi-blood","--resume",r.path.clone()]]
+    let seq = signed_osc(r.token,"$prefix:argv=${std.text.join(args,",")}")
+    if r.path.is_empty() || seq.len() > 2048 { seq = signed_osc(r.token,"$prefix:clear=1") }
+    if (try std.sys.Stdio.write_out(seq)).is_err() { r.token = "" }
+}
+test "Rex program resume published vector" {
+    assert signed_osc("dummy-token-replace-me","pid=74877:time=1795543200:clear=1") == "\x1b]7577;pid=74877:time=1795543200:clear=1:mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93\x1b\\"
+    assert !valid_token("short") && valid_token("12345678901234567890-_")
+}

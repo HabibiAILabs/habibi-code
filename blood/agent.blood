@@ -1,0 +1,144 @@
+namespace habibi_blood
+
+pub struct Session {
+    target: ModelTarget
+    skills: Skills
+    limits: Limits
+    prefs: Preferences = Preferences {}
+    history: Vec<ChatMessage> = []
+    audit: Vec<ChatMessage> = []
+    catalog: Vec<ToolSpec> = []
+    context: str = ""
+    server: str = ""
+}
+@derive(Copy)
+pub enum Policy { Ask, Deny, AutoApprove }
+fn tool_access(session: Session) -> ToolAccess {
+    ToolAccess { mcp: session.prefs.mcp_enabled, executable: session.server.clone(), skills: session.skills.catalog.clone() }
+}
+
+// This is the only place a proposed call becomes an authorized operation.
+// Neither model output nor a saved provider response can set the policy.
+priv fn authorize(mut stream: RunStream, call: SavedCall, policy: Policy)
+    -> bool needs { RunEvents } fails { ProviderError } {
+    let approved = match policy {
+        .AutoApprove => true,
+        .Deny => false,
+        .Ask => RunEvents.approve(mut stream,call)?,
+    }
+    if stream.cancelled() { return false }
+    RunEvents.publish(mut stream,.Started { call: call.clone() })?
+    approved
+}
+priv fn denied() -> ToolResult { ToolResult { output: "Denied by user. Do not retry.", failed: true } }
+priv fn perform(mut session: Session, mut stream: RunStream, calls: Vec<SavedCall>)
+    -> Vec<ToolResult> needs { ToolHost } fails { ProviderError } {
+    if calls.is_empty() { return [] }
+    let results = ToolHost.execute(calls,tool_access(session),mut stream)?
+    if results.len() != calls.len() { fail ProviderError { message: "Missing tool results" } }
+    for i in 0..calls.len() {
+        if results[i].failed || calls[i].name != "load_skill" { continue }
+        if calls[i].arguments.get_view("name") is .Some(value) {
+            let name = value.as_str() ?? ""
+            session.skills.loaded.insert(name.clone(),results[i].output.clone())
+            session.skills.changed.push(name)
+        }
+    }
+    results
+}
+priv fn finish_call(mut stream: RunStream, call: SavedCall, move result: ToolResult)
+    -> ChatMessage needs { RunEvents } fails { ProviderError } {
+    RunEvents.publish(mut stream,.Finished { id: call.id.clone(), output: result.output.clone(), failed: result.failed })?
+    .Tool { id: call.id.clone(), name: call.name.clone(), output: result.output, failed: result.failed, images: result.images }
+}
+priv fn script_calls(mut session: Session, mut stream: RunStream, parent: SavedCall, policy: Policy)
+    -> ToolResult needs { ToolHost, CodeMode, RunEvents } fails { ProviderError } {
+    let invalid = ToolResult { output: "Invalid code, child call or resource limit exceeded.", failed: true }
+    let .Some(source) = parent.arguments.get_view("code") else { return invalid }
+    let code = source.as_str() ?? ""
+    if code.is_empty() || code.len() > 65536 { return invalid }
+    let catalog = session.catalog.clone()
+    let data = "{\"code\":${std.json.encode(code)},\"catalog\":${std.json.encode(catalog)}}"
+    let pictures: Vec<Attachment> = []
+    let script = CodeMode.open()
+    defer CodeMode.close(move script)
+    let count: u64 = 0
+    loop {
+        if stream.cancelled() { return invalid }
+        let action = CodeMode.advance(script,data)
+        let requests = match move action {
+            .Done { output, failed } => { return ToolResult { output, failed, images: pictures } },
+            .Propose { calls } => calls,
+        }
+        if requests.is_empty() || requests.len() > 8 || count+requests.len() > 64 { return invalid }
+        let batch: Vec<SavedCall> = []
+        let approved: Vec<SavedCall> = []
+        for request in requests {
+            let allowed = false
+            for spec in catalog { if spec.name == request.name { allowed = true } }
+            if !allowed || request.name == "codemode" || !request.arguments.is_object() { return invalid }
+            batch.push(SavedCall { id: "${parent.id}/$count", name: request.name.clone(), arguments: request.arguments.clone() })
+            count += 1
+        }
+        for call in batch {
+            if authorize(mut stream,call,policy)? { approved.push(call.clone()) }
+            if stream.cancelled() { return invalid }
+            session.audit.push(.Assistant { reply: Round { text: "", calls: [call.clone()], native: [] } })
+        }
+        let results = perform(mut session,mut stream,approved)?
+        if stream.cancelled() { return invalid }
+        let replies: Vec<str> = []
+        let index: u64 = 0
+        for call in batch {
+            let result = if index < approved.len() && approved[index].id == call.id {
+                index += 1
+                results[index-1].clone()
+            } else { denied() }
+            for image in result.images { pictures.push(image.clone()) }
+            let value = if !result.failed && call.name.starts_with("mcp__") { result.output.clone() } else { std.json.encode(result.output) }
+            replies.push("{\"output\":$value,\"failed\":${result.failed}}")
+            session.audit.push(finish_call(mut stream,call,move result)?)
+        }
+        data = "[${std.text.join(replies,",")}]"
+    }
+}
+
+pub fn turn(mut session: Session, mut stream: RunStream, move prompt: ChatMessage, policy: Policy)
+    needs { Ai, ToolHost, CodeMode, RunEvents } fails { ProviderError } {
+    session.history.push(move prompt)
+    let rounds: u64 = 0
+    while session.limits.turns == 0 || rounds < session.limits.turns {
+        rounds += 1
+        let steering = stream.take_steering()
+        for text in steering {
+            session.history.push(user_message(text))
+            RunEvents.publish(mut stream,.Steering { text: text.clone() })?
+        }
+        let messages: Vec<ChatMessage> = []
+        let metadata = skill_context(session.skills)
+        if !metadata.is_empty() { messages.push(user_message(metadata)) }
+        if !session.context.is_empty() { messages.push(user_message(session.context)) }
+        for row in session.history { messages.push(row.clone()) }
+        if context_size(messages) > session.limits.bytes { fail ProviderError { message: "Context full; compact or increase the byte limit." } }
+        let tools = ToolHost.catalog(tool_access(session),mut stream)?
+        session.catalog = tools.clone()
+        RunEvents.checkpoint(mut stream,session)
+        if session.prefs.codemode_enabled { tools.push(code_definition()?) }
+        let reply = Ai.complete(AiRequest { target: session.target.clone(), messages, tools },mut stream)?
+        if stream.cancelled() { return }
+        let calls = reply.calls.clone()
+        session.history.push(.Assistant { reply })
+        if calls.is_empty() && !stream.has_steering() { return }
+        for call in calls {
+            let ok = authorize(mut stream,call,policy)?
+            if stream.cancelled() { return }
+            let result = if !ok { denied() }
+                else if call.name != "codemode" { perform(mut session,mut stream,[call.clone()])?[0].clone() }
+                else if session.prefs.codemode_enabled { script_calls(mut session,mut stream,call,policy)? }
+                else { ToolResult { output: "Code mode disabled.", failed: true } }
+            if stream.cancelled() { return }
+            session.history.push(finish_call(mut stream,call,move result)?)
+        }
+    }
+    fail ProviderError { message: "Model turn limit reached." }
+}

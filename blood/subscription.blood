@@ -1,0 +1,304 @@
+namespace habibi_blood
+// Compatibility only: old .bloodlog thread IDs are owned by the app server.
+fn legacy_start(opt: Options, context: str) needs { TerminalReports, ModelPicker, std.sys.Random, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad, CodexError } {
+    let tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    let lock: Option<std.os.Fd> = if opt.path.is_empty() { .None } else {
+        let flags = if opt.resume { std.os.O_RDWR } else { std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL }
+        let fd = std.os.open(opt.path,flags | std.os.o_nofollow() | std.os.O_CLOEXEC,384)?
+        errdefer { drop_socket(move fd) }
+        std.os.flock(fd,.ExclusiveNonBlocking)?
+        .Some(move fd)
+    }
+    errdefer { release_lock(move lock) }
+    subscription(opt.prompt,opt.model,context,opt.listing,tty,opt.writable,lock,opt.resume,opt.rpc)?
+    release_lock(move lock)
+}
+fn release_lock(move lock: Option<std.os.Fd>) needs { std.os.Libc } {
+    match move lock { .Some(fd) => drop_socket(move fd), .None => () }
+}
+struct CodexError { stage: str }
+struct Link { active: str, serial: u64, accepted: Vec<str>, pics: Vec<Picture>, data: std.bytes.Bytes, pos: u64, rich: bool, diff: str, rpc: bool, thread: str, usage: u64 }
+fn send(mut child: std.sys.IoChild, json: str) fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(json)
+    b.push_byte(10)
+    child.write_all(b.view_of())?
+}
+fn packet(mut child: std.sys.IoChild, mut link: Link) -> str fails { std.sys.IoError, std.Malformed, CodexError } {
+    let line = std.bytes.Bytes.new()
+    packet_part(mut child,mut link,mut line,false)?
+}
+fn packet_part(mut child: std.sys.IoChild, mut link: Link, mut line: std.bytes.Bytes, watch: bool) -> str fails { std.sys.IoError, std.Malformed, CodexError } {
+    loop {
+        if link.pos == link.data.len() {
+            link.data.clear()
+            link.pos = 0
+            let n = if watch {
+                try { child.read_stdout_within(mut link.data,25000000)? } catch { std.sys.IoError { kind: .TimedOut, .. } => { return "" }, _ => ? }
+            } else { child.read_stdout_within(mut link.data,120000000000)? }
+            if n == 0 { fail CodexError { stage: "server closed" } }
+        }
+        let start = link.pos
+        while link.pos < link.data.len() && link.data.view_of()[link.pos] != 10 { link.pos += 1 }
+        line.push_bytes(link.data.view_of()[start..link.pos])
+        if line.len() > 8388608 { fail CodexError { stage: "oversize packet" } }
+        if link.pos < link.data.len() { link.pos += 1; return line.to_str()? }
+    }
+}
+fn receive(mut child: std.sys.IoChild, mut link: Link, wanted: u64) -> str needs { TerminalReports, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, CodexError } {
+    let paint = painter(link.rich)
+    let reply = ""
+    let watching = wanted == 0 && link.rich && !link.active.is_empty() && std.os.term_exit_enter_raw(0,1) == 0
+    defer end_watch(watching)
+    let q = new_queue()
+    let partial = std.bytes.Bytes.new()
+    let waiting: u64 = 0
+    let stopping: u64 = 0
+    let idle: u64 = 0
+    loop {
+        if watching && stopping == 0 {
+            watch_keys(mut q,if waiting == 0 { .Remote } else { .RemoteBusy })?
+            let thread = std.json.encode(link.thread)
+            let turn = std.json.encode(link.active)
+            if !q.cancel.is_empty() {
+                link.serial += 1
+                stopping = link.serial
+                send(mut child,"{\"id\":$stopping,\"method\":\"turn/interrupt\",\"params\":{\"threadId\":$thread,\"turnId\":$turn}}")?
+                std.sys.Stdio.write_out("\r\nStopping…\r\n")?
+            } else if waiting == 0 && !q.steer.is_empty() {
+                link.serial += 1
+                waiting = link.serial
+                let text = std.json.encode(q.steer[0])
+                send(mut child,"{\"id\":$waiting,\"method\":\"turn/steer\",\"params\":{\"threadId\":$thread,\"expectedTurnId\":$turn,\"input\":[{\"type\":\"text\",\"text\":$text}]}}")?
+            }
+        }
+        let line = packet_part(mut child,mut link,mut partial,watching)?
+        if line.is_empty() {
+            idle += 1
+            if idle >= 4800 { fail CodexError { stage: "turn timeout" } }
+            continue
+        }
+        idle = 0
+        partial.clear()
+        let event = std.json.Cursor.new(line)
+        if event.get_field("method")? is .Some(method) {
+            let kind = method.as_str()?
+            if wanted == 0 {
+                let params = event.opt_field("params")?
+                let source = if params is .Some(p) { p.str_or("threadId","")? } else { "" }
+                let turn = if params is .Some(p) { p.str_or("turnId","")? } else { "" }
+                if !link.active.is_empty() && !turn.is_empty() && turn != link.active { continue }
+                if !source.is_empty() && source != link.thread { continue }
+            }
+            if event.get_field("id")? is .Some(id) {
+                let n = id.as_u64()?
+                send(mut child,"{\"id\":$n,\"error\":{\"code\":-32601,\"message\":\"Request denied\"}}")?
+            } else if wanted == 0 && kind == "item/agentMessage/delta" {
+                let delta = event.field("params")?.field("delta")?.as_str()?
+                if link.rpc { rpc_delta(delta)? } else { stream_text(mut paint,delta)? }
+                if reply.len()+delta.len() > 8388608 { fail CodexError { stage: "reply too long" } }
+                reply.push(delta)
+            } else if wanted == 0 && kind == "turn/diff/updated" {
+                link.diff = event.field("params")?.field("diff")?.as_str()?
+            } else if wanted == 0 && kind == "thread/tokenUsage/updated" {
+                link.usage = try { event.field("params")?.field("tokenUsage")?.field("last")?.field("totalTokens")?.as_u64()? } catch { std.json.Bad { .. } => link.usage }
+            } else if link.rich && wanted == 0 && kind == "item/started" {
+                let item = event.field("params")?.field("item")?
+                let tool = item.field("type")?.as_str()?
+                if tool == "commandExecution" || tool == "fileChange" || tool == "mcpToolCall" || tool == "webSearch" || tool == "collabAgentToolCall" {
+                    let detail = item.str_or("command","")?
+                    flush_text(mut paint)?; transfer_gallery(mut link.pics,mut paint.pics)
+                    std.sys.Stdio.write_out("\n\x1b[2m  ↳ $tool ${visible(detail)}\x1b[0m\n")?
+                }
+            } else if wanted == 0 && kind == "turn/completed" {
+                let status = event.field("params")?.field("turn")?.field("status")?.as_str()?
+                let done = event.field("params")?.field("turn")?.str_or("id","")?
+                if !link.active.is_empty() && !done.is_empty() && done != link.active { continue }
+                if waiting != 0 { std.sys.Stdio.write_out("\r\nTurn ended before steering was confirmed.\r\n")? }
+                if status == "interrupted" && link.rich {
+                    std.sys.Stdio.write_out("\r\nStopped. Tool changes remain.\r\n")?
+                    return "$reply\n[interrupted]"
+                }
+                if status != "completed" { fail CodexError { stage: "turn failed" } }
+                flush_text(mut paint)?; transfer_gallery(mut link.pics,mut paint.pics)
+                return reply
+            }
+        } else if waiting != 0 && event.field("id")?.as_u64()? == waiting {
+            waiting = 0
+            let text = q.steer.pop() ?? ""
+            if event.get_field("error")? is .Some(_) { std.sys.Stdio.write_out("Steering rejected.\r\n")? }
+            else { link.accepted.push(text); std.sys.Stdio.write_out("Steering accepted.\r\n")? }
+        } else if stopping != 0 && event.field("id")?.as_u64()? == stopping {
+            if event.get_field("error")? is .Some(_) {
+                stopping = 0; q.cancel = ""
+                std.sys.Stdio.write_out("Stop request rejected.\r\n")?
+            }
+        } else if event.field("id")?.as_u64()? == wanted {
+            if event.get_field("error")? is .Some(e) { fail CodexError { stage: "RPC $wanted" } }
+            return line
+        }
+    }
+}
+fn call_server(mut child: std.sys.IoChild, mut link: Link, id: u64, method: str, params: str) -> str needs { TerminalReports, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, CodexError } {
+    send(mut child,"{\"id\":$id,\"method\":\"$method\",\"params\":$params}")?
+    receive(mut child,mut link,id)?
+}
+@derive(std.Json)
+struct RemoteModel { model: str }
+priv fn subscription(first: str, model: str, context: str, listing: bool, tty: bool, writable: bool, lock: Option<std.os.Fd>, resume: bool, rpc: bool) needs { TerminalReports, ModelPicker, std.sys.Random, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad, CodexError } {
+    let cmd = std.sys.command("codex")
+    for arg in ["app-server","--forced-login-method","chatgpt"] { std.sys.arg(mut cmd,arg) }
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Null
+    let child = std.sys.spawn_io(cmd,opts)?
+    errdefer { child.abort() }
+    let link = Link { active: "", serial: 1000000000, accepted: [], pics: [], data: std.bytes.Bytes.new(), pos: 0, rich: tty && first.is_empty() && !rpc, diff: "", rpc: rpc, thread: "", usage: 0 }
+    call_server(mut child,mut link,1,"initialize","{\"clientInfo\":{\"name\":\"habibi_blood\",\"title\":\"Habibi Blood\",\"version\":\"${app_version()}\"}}")?
+    send(mut child,r#"{"method":"initialized","params":{}}"#)?
+    let info = call_server(mut child,mut link,2,"account/read",r#"{"refreshToken":false}"#)?
+    let auth = try { std.json.Cursor.new(info).field("result")?.field("account")?.field("type")?.as_str()? } catch { std.json.Bad { .. } => "signed-out" }
+    if auth != "chatgpt" { fail CodexError { stage: "Sign in with codex login" } }
+    if listing {
+        let list = call_server(mut child,mut link,3,"model/list","{}")?
+        let models = std.json.Cursor.new(list).field("result")?.field("data")?.decode<Vec<RemoteModel>>()?
+        for m in models { std.sys.Stdio.write_out("  ${visible(m.model)}\n")? }
+    } else {
+        let sandbox = if writable { "workspace-write" } else { "read-only" }
+        let choice = if model.is_empty() { "null" } else { std.json.encode(model) }
+        let persist = !resume && lock is .Some(_)
+        let common = "\"modelProvider\":\"openai\",\"model\":$choice,\"sandbox\":\"$sandbox\",\"approvalPolicy\":\"never\""
+        let start = if resume {
+            let id = load_thread(lock)?
+            call_server(mut child,mut link,3,"thread/resume","{$common,\"threadId\":${std.json.encode(id)}}")?
+        } else {
+            let ephemeral = !persist
+            call_server(mut child,mut link,3,"thread/start","{$common,\"ephemeral\":$ephemeral}")?
+        }
+        let result = std.json.Cursor.new(start).field("result")?
+        link.thread = result.field("thread")?.field("id")?.as_str()?
+        let thread = std.json.encode(link.thread)
+        let current = result.field("model")?.as_str()?
+        let interactive = first.is_empty() && !rpc
+        let turns: u64 = 0
+        let selected = current.clone()
+        let pending = ""
+        let q = new_queue()
+        let ed = editor()
+        let prompt = first.clone()
+        let seq: u64 = 4
+        let dir = "/tmp/habibi-${std.Uuid.v4()?.text()}"
+        let socket = std.json.encode("$dir/control.sock")
+        let listener = control_open(dir,rpc)?
+        errdefer { control_close(move listener,dir) }
+        if rpc { ready(link.thread,false,socket,"null")? }
+        let fullscreen = enter_screen(mut ed,interactive && tty)?
+        defer exit_screen(fullscreen)
+        if interactive && !fullscreen { banner("ChatGPT · $current · $sandbox · Esc stop · Ctrl-T steer",tty)? }
+        loop {
+            let image = ""
+            if rpc {
+                if prompt.is_empty() { prompt = rpc_next(mut q,link.thread,listener,socket)? }
+                if prompt.is_empty() { break }
+                if prompt.trim().starts_with("/secret") {
+                    rpc_end("Private commands require a native provider")?
+                    prompt = ""
+                    continue
+                }
+                std.sys.Stdio.write_out("{\"event\":\"run_started\"}\n")?
+            }
+            if !interactive && prompt.trim().starts_with("/secret") { fail CodexError { stage: "Private commands require a native provider" } }
+            if interactive {
+                ed.ui.label = "ChatGPT · $selected"
+                ed.ui.stats = "$sandbox   $turns turns   ${link.usage} tokens"
+                prompt = compose(mut ed,tty,mut pending)?
+                if prompt.trim().starts_with("/secret") { std.sys.Stdio.write_out("Secret commands unavailable. Do not paste credentials.\n")?; continue }
+                if prompt == "/quit" { break }
+                if prompt == "/help" { std.sys.Stdio.write_out("/status · /models · /model NAME · /diff · /compact · /undo · /mcp · /image PATH · /send PATH (upload image to ChatGPT) · /quit\n")?; continue }
+                if prompt == "/status" {
+                    std.sys.Stdio.write_out("${visible(selected)} · $sandbox · $turns turns this run · ${link.usage} tokens last turn\n")?
+                    continue
+                }
+                if prompt == "/diff" {
+                    let p = painter(tty)
+                    if link.diff.is_empty() { std.sys.Stdio.write_out("No diff this turn.\n")? }
+                    else { stream_text(mut p,"```diff\n${link.diff}\n```\n")? }
+                    continue
+                }
+                if prompt.starts_with("/model ") { selected = prompt[7..prompt.len()].trim(); continue }
+                if prompt == "/models" || prompt == "/mcp" {
+                    let method = if prompt == "/models" { "model/list" } else { "mcpServerStatus/list" }
+                    let list = call_server(mut child,mut link,seq,method,"{}")?
+                    seq += 1
+                    let data = std.json.Cursor.new(list).field("result")?.field("data")?
+                    if prompt == "/models" {
+                        let models = data.decode<Vec<RemoteModel>>()?
+                        for m in models { std.sys.Stdio.write_out("  ${visible(m.model)}\n")? }
+                    } else {
+                        let servers = data.decode<Vec<ServerName>>()?
+                        for server in servers { std.sys.Stdio.write_out("  ${visible(server.name)}\n")? }
+                        if servers.is_empty() { std.sys.Stdio.write_out("No servers.\n")? }
+                    }
+                    continue
+                }
+                if prompt == "/compact" || prompt == "/undo" {
+                    if prompt == "/undo" && turns == 0 { std.sys.Stdio.write_out("No new turns.\n")?; continue }
+                    if prompt == "/undo" {
+                        call_server(mut child,mut link,seq,"thread/rollback","{\"threadId\":$thread,\"numTurns\":1}")?
+                        turns -= 1
+                        std.sys.Stdio.write_out("Removed one conversation turn. Files unchanged.\n")?
+                    } else {
+                        call_server(mut child,mut link,seq,"thread/compact/start","{\"threadId\":$thread}")?
+                        receive(mut child,mut link,0)?
+                        std.sys.Stdio.write_out("Context compacted.\n")?
+                    }
+                    seq += 1
+                    continue
+                }
+                if preview_command(mut ed,prompt,tty)? { continue }
+                if prompt.starts_with("/send ") {
+                    image = image_input(prompt[6..prompt.len()].trim(),true)
+                    if image.is_empty() { std.sys.Stdio.write_out("Use /send relative image (4 MiB max after conversion).\n")?; continue }
+                    prompt = "Describe this image."
+                }
+                if prompt.is_empty() { continue }
+            }
+            if interactive && tty { remember(mut ed,"user",prompt) }
+            if turns == 0 && !context.is_empty() { prompt = "$context\n$prompt" }
+            let text = std.json.encode(prompt)
+            link.diff = ""
+            let started = call_server(mut child,mut link,seq,"turn/start","{\"threadId\":$thread,\"model\":${std.json.encode(selected)},\"input\":[{\"type\":\"text\",\"text\":$text}$image]}")?
+            let turn = std.json.Cursor.new(started).field("result")?.opt_field("turn")?
+            link.active = if turn is .Some(item) { item.str_or("id","")? } else { "" }
+            let reply = receive(mut child,mut link,0)?
+            link.active = ""
+            for text in link.accepted { remember(mut ed,"steering",text) }
+            link.accepted.clear()
+            if interactive && tty { remember(mut ed,"assistant",reply); transfer_gallery(mut ed.pics,mut link.pics) }
+            if persist && turns == 0 {
+                if lock is .Some(fd) {
+                    if fd.lseek(0,std.os.SEEK_END)? == 0 { std.os.write_all(fd,"{\"chatgpt\":$thread}\n")? }
+                }
+            }
+            turns += 1
+            if rpc { rpc_end("")?; prompt = "" }
+            else { std.sys.Stdio.write_out("\n")? }
+            seq += 1
+            if !interactive && !rpc { break }
+        }
+        control_close(move listener,dir)
+    }
+    child.abort()
+}
+
+@derive(std.Json)
+struct ServerName { name: str }
+fn load_thread(lock: Option<std.os.Fd>) -> str needs { std.os.Libc } fails { std.os.Errno, std.Malformed, std.json.Bad, CodexError } {
+    if lock is .Some(fd) {
+        let b = std.bytes.Bytes.zeroed(512)
+        let n = fd.pread(mut b.slice_mut(0,512),0)?
+        let text = std.text.from_utf8_slice(b.view_of()[0..n])?
+        let id = std.json.Cursor.new(text).field("chatgpt")?.as_str()?
+        if id.len() == 36 && !id.contains("/") { return id }
+    }
+    fail CodexError { stage: "invalid session" }
+}

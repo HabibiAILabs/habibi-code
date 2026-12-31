@@ -1,0 +1,261 @@
+namespace habibi_blood
+
+// Sign in with ChatGPT for locally hosted clients. Neither the Rust client's
+// credential files nor the Codex CLI have a role in this registration.
+service ChatGPTPlan {
+    fn access() -> str fails { ProviderError };
+    fn manage(action: str, profile: str, consent: bool) fails { ProviderError };
+}
+@derive(std.Json)
+struct PlanProfile {
+    label: str
+    client_id: str = ""
+    subject: str = ""
+    email: str = ""
+    id_token: str = ""
+    access_token: str = ""
+    refresh_token: str = ""
+    expires_at: u64 = 0
+    scopes: Vec<str> = []
+}
+@derive(std.Json)
+struct PlanStore {
+    ext_agent_host_id: str
+    active: str = ""
+    profiles: Vec<PlanProfile> = []
+}
+struct PlanReply { status: i32, body: str }
+fn plan_http(url: str, body: str) -> PlanReply needs { Http } fails { ProviderError, std.Malformed } {
+    let headers: Vec<str> = ["Accept: application/json","User-Agent: habibi-blood/${app_version()}"]
+    if !body.is_empty() { headers.push("Content-Type: application/x-www-form-urlencoded") }
+    let handle = start_http(url,body,headers,15)?
+    defer Http.close(handle)
+    let data = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.zeroed(65536)
+    let status: i32 = 0
+    loop {
+        let n = Http.next(handle,mut buf.slice_mut(0,65536),mut status)
+        if n == -1 { return PlanReply { status, body: data.to_str()? } }
+        if n < 0 || data.len()+n.to_u64() > 262144 { fail ProviderError { message: "ChatGPT authentication request failed. Check the network and TLS settings." } }
+        data.push_bytes(buf.view_of()[0..n.to_u64()])
+    }
+}
+fn issued_client(value: str) -> bool {
+    safe_header(value) && value.len() <= 512 && value != "dynamic_agent_client"
+}
+fn plan_label(value: str) -> bool {
+    if value.is_empty() || value.len() > 48 || value.starts_with("-") { return false }
+    for c in value.chars() {
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 95) { return false }
+    }
+    true
+}
+fn plan_enabled(p: PlanProfile) -> bool {
+    p.scopes.contains("chatgpt.tokens.use.direct") && p.scopes.contains("resource.invoke")
+}
+fn plan_state(p: PlanProfile) -> str {
+    if p.access_token.is_empty() { return "signed out" }
+    if !plan_enabled(p) { return "plan usage disabled" }
+    "ChatGPT plan enabled"
+}
+fn plan_index(store: PlanStore, label: str) -> u64 {
+    for i in 0..store.profiles.len() { if store.profiles[i].label == label { return i } }
+    store.profiles.len()
+}
+fn plan_save(dir: str, store: PlanStore) needs { std.os.Libc, std.sys.Random } fails { std.os.Errno, InvalidArguments } {
+    let data = std.json.encode(store)
+    if data.len() > 2097152 { fail InvalidArguments {} }
+    save_private(dir,"chatgpt.json",data)?
+}
+fn plan_load(dir: str, create: bool) -> PlanStore needs { std.os.Libc, std.sys.Random }
+    fails { std.os.Errno, std.Malformed, std.json.Bad, InvalidArguments, ProviderError } {
+    let fd = try { std.os.open("$dir/chatgpt.json",std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC,0)? }
+    catch { std.os.Errno { code } => {
+        if code != std.os.ENOENT { fail std.os.Errno { code } }
+        if !create { fail ProviderError { message: "Sign in with ChatGPT first: habibi-blood login chatgpt" } }
+        let initial = PlanStore { ext_agent_host_id: "urn:uuid:${std.Uuid.v4()?.text()}" }
+        plan_save(dir,initial)?
+        return initial
+    } }
+    defer drop_socket(move fd)
+    let store = std.json.decode<PlanStore>(read_locked(fd,2097152,true)?)?
+    let host = store.ext_agent_host_id
+    if !host.starts_with("urn:uuid:") || host.len() != 45 || !safe_header(host) { fail InvalidArguments {} }
+    let labels: Set<str> = Set.new()
+    let clients: Set<str> = Set.new()
+    for p in store.profiles {
+        if !plan_label(p.label) || !labels.insert(p.label.clone()) || !issued_client(p.client_id) || !clients.insert(p.client_id.clone()) || p.subject.is_empty() { fail InvalidArguments {} }
+    }
+    if !store.active.is_empty() && !labels.contains(store.active) { fail InvalidArguments {} }
+    store
+}
+fn plan_snapshot(dir: str, create: bool) -> PlanStore needs { std.os.Libc, std.sys.Random }
+    fails { std.os.Errno, std.Malformed, std.json.Bad, InvalidArguments, ProviderError } {
+    let lock = auth_lock(dir,"chatgpt")?
+    defer drop_socket(move lock)
+    plan_load(dir,create)?
+}
+fn plan_commit(dir: str, host: str, old: PlanProfile, current: PlanProfile) needs { std.os.Libc, std.sys.Random }
+    fails { std.os.Errno, std.Malformed, std.json.Bad, InvalidArguments, ProviderError } {
+    let lock = auth_lock(dir,"chatgpt")?
+    defer drop_socket(move lock)
+    let store = plan_load(dir,false)?
+    let i = plan_index(store,old.label)
+    if store.ext_agent_host_id != host || (i == store.profiles.len() && !old.client_id.is_empty()) ||
+        (i < store.profiles.len() && std.json.encode(store.profiles[i]) != std.json.encode(old)) {
+        fail ProviderError { message: "ChatGPT registration changed during sign-in. Try again." }
+    }
+    for p in store.profiles {
+        if p.label != old.label && p.client_id == current.client_id { fail ProviderError { message: "This ChatGPT registration belongs to another saved profile." } }
+    }
+    if i == store.profiles.len() { store.profiles.push(current.clone()) } else { store.profiles[i] = current.clone() }
+    store.active = current.label.clone()
+    plan_save(dir,store)?
+}
+fn plan_tokens(raw: str, old: PlanProfile, client: str, nonce: str) -> PlanProfile needs { OpenAIIdentity, std.sys.Clock }
+    fails { ProviderError, std.json.Bad, InvalidArguments } {
+    unique_object(raw)?
+    let obj = std.json.Cursor.new(raw)
+    let refresh = nonce.is_empty()
+    let p = old.clone()
+    p.client_id = client.clone()
+    let id = obj.str_or("id_token","")?
+    if !refresh || !id.is_empty() {
+        let identity = OpenAIIdentity.validate(id,client,nonce)?
+        if !old.subject.is_empty() && identity.subject != old.subject { fail ProviderError { message: "ChatGPT account mismatch. Saved credentials were left unchanged." } }
+        p.subject = identity.subject
+        p.email = identity.email
+        p.id_token = id
+    }
+    if obj.str_or("client_id",client)? != client || std.text.ascii_lower_str(obj.field("token_type")?.as_str()?) != "bearer" { fail InvalidArguments {} }
+    let life = obj.field("expires_in")?.as_u64()?
+    p.access_token = obj.field("access_token")?.as_str()?
+    p.refresh_token = obj.str_or("refresh_token","")?
+    if !safe_header(p.access_token) || life == 0 || life > 315360000 { fail InvalidArguments {} }
+    p.expires_at = epoch()+life
+    if !refresh || obj.get_field("scope")?.is_some() { p.scopes = obj.str_or("scope","")?.split(" ") }
+    if (refresh || p.scopes.contains("offline_access")) && p.refresh_token.is_empty() { fail InvalidArguments {} }
+    p
+}
+fn plan_exchange(client: str, fields: str) -> PlanReply needs { Http } fails { ProviderError, std.Malformed } {
+    let body = "client_id=${form(client)}&resource=${form("https://api.openai.com/v1")}&$fields"
+    plan_http("https://auth.openai.com/api/accounts/oauth/token",body)?
+}
+fn token_error(body: str) -> str {
+    let error = std.json.Cursor.new(body).field("error") ?? { return "" }
+    error.as_str() ?? (error.str_or("code","") ?? "")
+}
+fn signed_out(p: PlanProfile) -> PlanProfile {
+    PlanProfile { label: p.label.clone(), client_id: p.client_id.clone(), subject: p.subject.clone(), email: p.email.clone() }
+}
+fn plan_access(dir: str, mut pinned: str) -> str needs { Http, OpenAIIdentity, std.os.Libc, std.sys.Random, std.sys.Clock }
+    fails { std.os.Errno, std.Malformed, std.json.Bad, InvalidArguments, ProviderError } {
+    // Serialize the entire read/refresh/replace operation across processes.
+    let lock = auth_lock(dir,"chatgpt")?
+    defer drop_socket(move lock)
+    let store = plan_load(dir,false)?
+    let i = plan_index(store,store.active)
+    if i == store.profiles.len() || store.profiles[i].access_token.is_empty() {
+        fail ProviderError { message: "Sign in with ChatGPT first: habibi-blood login chatgpt" }
+    }
+    let p = store.profiles[i].clone()
+    if !pinned.is_empty() && pinned != p.client_id { fail ProviderError { message: "Active ChatGPT account changed. Restart Habibi to use the new account." } }
+    let consent = "ChatGPT plan usage disabled. Run habibi-blood login chatgpt ${p.label} --consent to enable it, or select another provider."
+    if !plan_enabled(p) { fail ProviderError { message: consent } }
+    if p.expires_at <= epoch()+120 {
+        if p.refresh_token.is_empty() { fail ProviderError { message: "ChatGPT session expired. Run habibi-blood login chatgpt ${p.label}." } }
+        let response = plan_exchange(p.client_id,"grant_type=refresh_token&refresh_token=${form(p.refresh_token)}")?
+        if response.status != 200 {
+            let invalid: Vec<str> = ["invalid_grant","invalid_refresh_token","token_expired","refresh_token_expired","refresh_token_invalidated","refresh_token_reused"]
+            if (response.status == 400 || response.status == 401) && invalid.contains(token_error(response.body)) {
+                store.profiles[i] = signed_out(p)
+                plan_save(dir,store)?
+                fail ProviderError { message: "ChatGPT session expired or revoked. Run habibi-blood login chatgpt ${p.label}." }
+            }
+            fail ProviderError { message: "ChatGPT refresh failed (HTTP ${response.status}). Credentials retained." }
+        }
+        p = plan_tokens(response.body,p,p.client_id,"")?
+        store.profiles[i] = p.clone()
+        plan_save(dir,store)?
+        if !plan_enabled(p) { fail ProviderError { message: consent } }
+    }
+    if !safe_header(p.access_token) { fail InvalidArguments {} }
+    pinned = p.client_id.clone()
+    p.access_token
+}
+fn revoke_plan(p: PlanProfile) -> bool needs { Http, std.sys.Clock } {
+    if p.refresh_token.is_empty() { return true }
+    let body = "token=${form(p.refresh_token)}&token_type_hint=refresh_token&client_id=${form(p.client_id)}"
+    // OpenAI's published OIDC revocation_endpoint, pinned to the issuer.
+    for i in 0..3 {
+        if i > 0 { std.sys.Clock.sleep(std.time.Duration { ns: i.to_i64()*500000000 }) }
+        let reply = plan_http("https://auth.openai.com/api/accounts/oauth/revoke",body) ?? { continue }
+        if reply.status < 500 { return reply.status == 200 }
+    }
+    false
+}
+fn plan_logout(dir: str, label: str) needs { Http, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+    fails { std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad, InvalidArguments, ProviderError } {
+    let lock = auth_lock(dir,"chatgpt")?
+    defer drop_socket(move lock)
+    let store = plan_load(dir,false)?
+    let name = if label.is_empty() { store.active.clone() } else { label.clone() }
+    let i = plan_index(store,name)
+    if i == store.profiles.len() { fail ProviderError { message: "Unknown ChatGPT profile. See habibi-blood accounts chatgpt." } }
+    let confirmed = revoke_plan(store.profiles[i])
+    store.profiles[i] = signed_out(store.profiles[i])
+    plan_save(dir,store)?
+    std.sys.Stdio.write_out("Signed out of ChatGPT locally ($name).\n")?
+    if !confirmed { std.sys.Stdio.eprintln("Remote revocation was not confirmed. Disconnect Habibi Blood in ChatGPT Settings → Security and login.") }
+}
+
+fn release_profile(move pinned: std.sync.Shared<std.sync.Mutex<str>>) {
+    std.sync.Shared.release_mutex<str>(move pinned)
+}
+layer LocalChatGPT: ChatGPTPlan needs { Http, OpenAIIdentity, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let pinned: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+    defer release_profile(move pinned)
+    fn access() -> str fails { ProviderError } {
+        let error = ""
+        let token = std.sync.Shared.with_mutex<str,str>(pinned,|mut client: str| {
+            try { plan_access("${config_home()?}-blood/auth",mut client)? } catch {
+                ProviderError { message } => { error = message.clone(); "" },
+                std.os.Errno { .. } | std.Malformed { .. } | std.json.Bad { .. } | InvalidArguments { .. } => {
+                    error = "Cannot load or renew private ChatGPT credentials. Check permissions or run habibi-blood login chatgpt."
+                    ""
+                }
+            }
+        })
+        if !error.is_empty() { fail ProviderError { message: error } }
+        token
+    }
+    fn manage(action: str, profile: str, consent: bool) fails { ProviderError } {
+        try {
+            let root = "${config_home()?}-blood"
+            private_folder(root)?
+            let dir = "$root/auth"
+            if action == "logout" { plan_logout(dir,profile)?; return }
+            let store = plan_snapshot(dir,action == "login")?
+            if action == "accounts" {
+                for p in store.profiles {
+                    let mark = if store.active == p.label { "*" } else { " " }
+                    std.sys.Stdio.write_out("$mark ${p.label}  ${fit_bar(p.email,100)}  ${plan_state(p)}\n")?
+                }
+                std.sys.Stdio.write_out("Manage usage: https://chatgpt.com/settings/usage\n")?
+                return
+            }
+            let label = if !profile.is_empty() { profile.clone() } else if !store.active.is_empty() { store.active.clone() } else { "default" }
+            if !plan_label(label) { fail ProviderError { message: "Use a short ChatGPT profile name containing letters, digits, underscores or hyphens." } }
+            let i = plan_index(store,label)
+            let old = if i < store.profiles.len() { store.profiles[i].clone() } else { PlanProfile { label: label.clone() } }
+            let p = plan_login(store.ext_agent_host_id,old,consent)?
+            plan_commit(dir,store.ext_agent_host_id,old,p)?
+            std.sys.Stdio.write_out("Signed in with ChatGPT ($label). ${plan_state(p)}.\n")?
+            if plan_enabled(p) { std.sys.Stdio.write_out("Manage usage: https://chatgpt.com/settings/usage\n")? }
+            else { std.sys.Stdio.write_out("To enable plan usage, run habibi-blood login chatgpt $label --consent.\n")? }
+        } catch {
+            ProviderError { message } => { fail ProviderError { message } },
+            _ => { fail ProviderError { message: "ChatGPT account operation failed. Check the callback, token response and private storage permissions." } }
+        }
+    }
+}

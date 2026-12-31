@@ -34,11 +34,13 @@ else:
 ''')
     (mock / "curl").chmod(0o755)
     checksums = []
-    for target in ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "x86_64-apple-darwin", "aarch64-apple-darwin"]:
-        path = fixture / f"habibi-v0.1.0-{target}.tar.gz"
-        binary = b'#!/bin/sh\nprintf "habibi 0.1.0\\n"\n'
+    for target in ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "x86_64-apple-darwin",
+                   "aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]:
+        name = "habibi-blood" if target.endswith("-gnu") else "habibi"
+        path = fixture / f"{name}-v0.1.0-{target}.tar.gz"
+        binary = f'#!/bin/sh\nprintf "{name} 0.1.0\\n"\n'.encode()
         with tarfile.open(path, "w:gz") as archive:
-            info = tarfile.TarInfo("habibi")
+            info = tarfile.TarInfo(name)
             info.size, info.mode = len(binary), 0o755
             archive.addfile(info, io.BytesIO(binary))
         checksums.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n")
@@ -48,6 +50,7 @@ else:
     env = dict(os.environ, PATH=str(mock) + os.pathsep + os.environ["PATH"], HOME=str(root), TEST_RELEASES=str(fixture))
     env.pop("HABIBI_VERSION", None)
     env.pop("HABIBI_INSTALL_DIR", None)
+    env.pop("HABIBI_VARIANT", None)
 
     def run(os_name="Linux", arch="x86_64", ok=True, **overrides):
         install_env = dict(env, TEST_OS=os_name, TEST_ARCH=arch, **overrides)
@@ -59,6 +62,21 @@ else:
         install_dir = root / f"bin with spaces-{os_name}-{arch}"
         run(os_name, arch, HABIBI_INSTALL_DIR=str(install_dir))
         assert subprocess.check_output([str(install_dir / "habibi" )], text=True).strip() == "habibi 0.1.0"
+        blood = install_dir / "habibi-blood"
+        run(os_name, arch, HABIBI_INSTALL_DIR=str(install_dir), HABIBI_VARIANT="blood", ok=os_name == "Linux")
+        if os_name == "Linux":
+            assert subprocess.check_output([blood, "--version"], text=True).strip() == "habibi-blood 0.1.0"
+            assert subprocess.check_output([install_dir / "habibi"], text=True).strip() == "habibi 0.1.0"
+        else:
+            assert not blood.exists()
+    run(ok=False, HABIBI_VARIANT="../other")
+    run(HABIBI_VARIANT="blood", HABIBI_VERSION="v0.1.0")
+    installed_blood = root / ".local/bin/habibi-blood"
+    original_blood = installed_blood.read_bytes()
+    sums.write_text(original_sums.replace(checksums[4][:64], "0" * 64))
+    assert "checksum mismatch" in run(ok=False, HABIBI_VARIANT="blood").stderr
+    assert installed_blood.read_bytes() == original_blood
+    sums.write_text(original_sums)
     run(HABIBI_VERSION="v0.1.0")
     installed = root / ".local/bin/habibi"
     original_binary = installed.read_bytes()
@@ -74,4 +92,4 @@ else:
     assert installed.read_bytes() == original_binary
     sums.write_text("")
     run(ok=False)
-print("Installer: all 4 platforms, latest/pinned versions, spaces, checksum rejection, atomic preservation: passed")
+print("Installer: all 6 builds, side-by-side install, latest/pinned versions, spaces, checksums and atomic preservation: passed")

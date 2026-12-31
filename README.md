@@ -1,8 +1,28 @@
 # Habibi
 
-A small, native Rust coding-agent prototype: **`libhabibi` owns the agent loop; `habibi` is its full-screen terminal frontend.** No external JavaScript runtime, Habibi daemon, or provider-agent subprocess (Ollama runs as a separate server). Optional code mode embeds QuickJS; explicitly configured MCP servers may run as child processes. Without MCP connections, a best-effort background GitHub release check is the only idle network activity; it never contacts model providers.
+Habibi is a terminal coding agent available as **`habibi`** (Rust, Linux and macOS) and **[`habibi-blood`](blood/README.md)** (Blood, Linux). Both have a full-screen editor, streaming responses, tool approvals, MCP, embedded QuickJS and resumable JSONL sessions.
 
-## What’s new in v0.9.1: rich Markdown and inline previews
+## What’s new in v0.10.0: Habibi Blood
+
+Install the Blood build alongside `habibi` on Linux x86-64 or ARM64. The release
+uses glibc, `libcurl.so.4` and `libcrypto.so.3` (Ubuntu 24.04 baseline).
+
+```sh
+curl -fsSL https://habibiailabs.github.io/habibi-code/install.sh | HABIBI_VARIANT=blood sh
+habibi-blood login chatgpt
+habibi-blood --provider chatgpt
+```
+
+Allow **Use your ChatGPT plan** in the browser. Blood registers its own client
+and uses the public Responses API. It keeps ChatGPT credentials separate from
+the Rust client. Claude and local Ollama are also supported.
+See the [Blood guide](blood/README.md) for builds, account profiles, terminal
+shortcuts, shared settings and session compatibility.
+
+The default installer still installs the Rust client. The commands below use
+`habibi` and its Rust library, `libhabibi`, unless indicated otherwise.
+
+## Previous release: v0.9.1
 
 Tables now use aligned columns, borders and wrapped cells, with labeled records on
 narrow terminals. Local Markdown images and completed `html-render` blocks appear

@@ -1,0 +1,332 @@
+namespace habibi_blood
+
+struct Draft { text: str = "", pos: u64 = 0 }
+fn filled(value: str) -> Draft { Draft { text: value.clone(), pos: value.len() } }
+struct Suggestion { command: str, description: str }
+struct Editor {
+    ui: Screen
+    pics: Vec<Picture> = []
+    log: Vec<str> = []
+    size: u64 = 0
+    history: Vec<str> = []
+    queue: std.bytes.Bytes
+    at: u64 = 0
+    pasted: std.bytes.Bytes
+    matching: u64 = 0
+    pasting: bool = false
+    remote: bool = false
+    draft: Draft = Draft {}
+    saved: Draft = Draft {}
+    back: u64 = 0
+    skills: Vec<Skill> = []
+    choice: u64 = 0
+    dismissed: bool = false
+    follow: bool = false
+    pending: str = ""
+    details: bool = false
+    detail_offset: u64 = 0
+    panel: Panel = Panel {}
+    form: SettingsForm = SettingsForm {}
+    lookup: bool = false
+    endpoint: str = ""
+    changes: Option<SettingsForm> = .None
+    snapshot: Inspection = Inspection {}
+    live_text: str = ""
+    dirty: bool = true
+}
+fn editor() -> Editor { Editor { ui: screen(), queue: std.bytes.Bytes.new(), pasted: std.bytes.Bytes.new() } }
+fn suggestions(e: Editor) -> Vec<Suggestion> {
+    let matches: Vec<Suggestion> = []
+    let prefix = std.text.ascii_lower_str(e.draft.text)
+    if e.dismissed || !e.pending.is_empty() || !prefix.starts_with("/") || prefix.contains(" ") || prefix.contains("\n") || prefix.contains("\t") { return matches }
+    let commands = ["/mcp","/inspect","/settings","/models","/model","/compact","/help","/secret","/update","/quit","/exit","/resume","/preview","/status","/skills","/image","/send"]
+    let labels = ["Manage MCP servers","Inspect context and tool calls","Configure session settings","List models","Choose a model","Summarize context","Show help","Browse private secrets","Upgrade instructions","Quit","Quit","Browse sessions for this folder","Browse HTML and image previews","Session and control socket","List available skills","Preview a local image","Send an image"]
+    for exact in [true,false] {
+        for i in 0..commands.len() {
+            if commands[i].starts_with(prefix) && (commands[i] == prefix) == exact {
+                matches.push(Suggestion { command: commands[i].clone(), description: labels[i].clone() })
+                if matches.len() == 5 { return matches }
+            }
+        }
+        let short = prefix[1..prefix.len()]
+        for skill in e.skills {
+            let command = "/skill:${skill.name}"
+            if (command.starts_with(prefix) || skill.name.starts_with(short)) && (command == prefix) == exact {
+                matches.push(Suggestion { command, description: "Skill · ${skill.description}" })
+                if matches.len() == 5 { return matches }
+            }
+        }
+    }
+    matches
+}
+fn expand_skill(skills: Vec<Skill>, text: str) -> str {
+    let prompt = text.trim()
+    if !prompt.starts_with("/skill:") { return text.clone() }
+    for skill in skills {
+        let command = "/skill:${skill.name}"
+        if !prompt.starts_with(command) { continue }
+        let rest = prompt[command.len()..prompt.len()]
+        if !rest.is_empty() && rest.byte(0) > 32 { continue }
+        let task = if rest.trim().is_empty() { "" } else { "\n\n${rest.trim()}" }
+        return "Use the ${skill.name} skill for this request. Load it with load_skill before proceeding, unless it is already loaded.$task"
+    }
+    text.clone()
+}
+fn save_history(mut e: Editor, text: str) {
+    let n = e.history.len()
+    if !text.trim().is_empty() && !text.trim().starts_with("/secret") && text.len() <= 65536 && (n == 0 || e.history[n-1] != text) {
+        if n >= 100 { e.history.drop_front(1) }
+        e.history.push(visible(text))
+    }
+    e.back = 0
+    e.saved = Draft {}
+}
+fn recall(mut e: Editor, older: bool) {
+    if older {
+        if e.back == e.history.len() { return }
+        if e.back == 0 { e.saved = e.draft.clone() }
+        e.back += 1
+    } else {
+        if e.back == 0 { return }
+        e.back -= 1
+    }
+    if e.back == 0 { e.draft = e.saved.clone() }
+    else {
+        let text = e.history[e.history.len()-e.back].clone()
+        e.draft = Draft { pos: text.len(), text }
+    }
+    e.dismissed = true
+    e.choice = 0
+}
+fn word_start(text: str, pos: u64) -> u64 {
+    let at = pos
+    let word = false
+    while at > 0 {
+        let prev = std.text.prev_grapheme(text,at)
+        if !text[prev..at].trim().is_empty() { word = true } else if word { break }
+        at = prev
+    }
+    at
+}
+fn word_end(text: str, pos: u64) -> u64 {
+    let at = pos
+    let word = false
+    while at < text.len() {
+        let next = std.text.next_grapheme(text,at)
+        if !text[at..next].trim().is_empty() { word = true } else if word { break }
+        at = next
+    }
+    at
+}
+fn edit_draft(mut d: Draft, k: Stroke, limit: u64 = 65536) {
+    let pos = d.pos
+    let end = d.text.len()
+    let left = pos
+    let right = pos
+    let insert = ""
+    match k.code {
+        "home" => { while d.pos > 0 && d.text.byte(d.pos-1) != 10 { d.pos -= 1 }; return },
+        "end" => { d.pos = d.text.find_from("\n",pos) ?? end; return },
+        "left" => { if pos > 0 { d.pos = std.text.prev_grapheme(d.text,pos) }; return },
+        "right" => { if pos < end { d.pos = std.text.next_grapheme(d.text,pos) }; return },
+        "word-left" => { d.pos = word_start(d.text,pos); return },
+        "word-right" => { d.pos = word_end(d.text,pos); return },
+        "erase-word" => { left = word_start(d.text,pos) },
+        "delete-word" => { right = word_end(d.text,pos) },
+        "backspace" => { if pos > 0 { left = std.text.prev_grapheme(d.text,pos) } },
+        "delete" | "ctrl-d" => { if pos < end { right = std.text.next_grapheme(d.text,pos) } },
+        "clear" => { d = Draft {}; return },
+        "kill" => {
+            right = d.text.find_from("\n",pos) ?? end
+            if right == pos && pos < end { right += 1 }
+        },
+        "newline" => { insert = "\n" },
+        "paste" | "text" => { insert = k.text.clone() },
+        _ => { return },
+    }
+    if end-(right-left)+insert.len() > limit { return }
+    if left == end { d.text.push(insert) }
+    else { d.text = "${d.text[0..left]}$insert${d.text[right..end]}" }
+    d.pos = left+insert.len()
+}
+fn complete_key(mut e: Editor, code: str, busy: bool) -> bool {
+    if code != "tab" && code != "backtab" && code != "down" && code != "up" && code != "enter" && code != "esc" { return false }
+    let options = suggestions(e)
+    if options.is_empty() { return false }
+    let n = options.len()
+    if e.choice >= n { e.choice = 0 }
+    if code == "up" || code == "backtab" { e.choice = (e.choice+n-1)%n }
+    else if code == "down" { e.choice = (e.choice+1)%n }
+    else if code == "esc" && !busy { e.dismissed = true }
+    else if code == "tab" || (code == "enter" && options[e.choice].command != e.draft.text) {
+        let text = "${options[e.choice].command} "
+        e.draft = Draft { pos: text.len(), text }
+        e.choice = 0
+    } else { return false }
+    true
+}
+fn clear_draft(mut e: Editor) {
+    e.draft = Draft {}
+    e.saved = Draft {}
+    e.choice = 0
+    e.dismissed = false
+    e.back = 0
+    e.follow = false
+}
+fn take_prompt(mut e: Editor) -> str {
+    let value = expand_skill(e.skills,e.draft.text)
+    save_history(mut e,value)
+    clear_draft(mut e)
+    if value.trim().starts_with("/") { return value.trim() }
+    value
+}
+fn page_offset(offset: u64, code: str) -> u64 {
+    if code == "page-up" { return if offset >= 10 { offset-10 } else { 0 } }
+    if code == "wheel-up" { return if offset >= 3 { offset-3 } else { 0 } }
+    if code == "page-down" { return offset+10 }
+    if code == "wheel-down" { return offset+3 }
+    offset
+}
+// Both the idle reader and the run-event pump use this state machine. Only the
+// caller can commit a submission, so a full queue can leave the draft intact.
+fn editor_key(mut e: Editor, k: Stroke, busy: bool) -> str {
+    e.dirty = true
+    let code = k.code.clone()
+    if code == "eof" { return "shutdown" }
+    if !e.panel.kind.is_empty() { return panel_key(mut e,k) }
+    if code == "interrupt" {
+        if !e.draft.text.is_empty() { clear_draft(mut e); return "cleared" }
+        return if busy { "stop" } else { "shutdown" }
+    }
+    if !e.pending.is_empty() {
+        if code == "f2" { e.details = !e.details; e.detail_offset = 0; return "" }
+        if code == "allow" || (e.details && code == "text" && k.text == "y") { return "allow" }
+        if code == "ctrl-n" || (e.details && code == "text" && k.text == "n") { return "deny" }
+        if e.details && code != "esc" { e.detail_offset = page_offset(e.detail_offset,code); return "" }
+    }
+    if complete_key(mut e,code,busy) { return "" }
+    e.dismissed = false
+    e.choice = 0
+    if code == "esc" {
+        if busy { return "stop" }
+        e.ui.scroll = 0
+        return ""
+    }
+    if code == "enter" || code == "alt-enter" {
+        return if code == "alt-enter" || e.follow { "follow" } else { "submit" }
+    }
+    if code == "up" || code == "ctrl-p" { recall(mut e,true) }
+    else if code == "down" || code == "ctrl-n" { recall(mut e,false) }
+    else if code == "clear" { clear_draft(mut e) }
+    else if code == "page-up" || code == "wheel-up" { e.ui.scroll += if code == "page-up" { 10 } else { 3 } }
+    else if code == "page-down" || code == "wheel-down" {
+        let step: u64 = if code == "page-down" { 10 } else { 3 }
+        e.ui.scroll = if e.ui.scroll > step { e.ui.scroll-step } else { 0 }
+    } else if code == "click" {
+        if e.ui.strip >= 5 {
+            let hit = hit_picture(k.text,e.ui.strip,e.pics.len())
+            if hit < 8 { e.panel = Panel { kind: "preview", selected: hit } }
+        }
+    } else { edit_draft(mut e.draft,k) }
+    ""
+}
+fn edit_input(mut e: Editor, control: Option<view RunStream>) -> str needs { std.sys.Stdio, std.os.Libc, TerminalReports, ModelPicker } fails { std.sys.IoError } {
+    e.remote = false
+    e.dirty = true
+    loop {
+        if e.at == e.queue.len() {
+            poll_models(mut e)
+            draw_editor(mut e,false)?
+            let ready = std.os.term_poll(0,1,60)
+            TerminalReports.refresh()
+            if ready < 0 && ready != -std.os.EINTR { return "/quit" }
+            if ready <= 0 {
+                if control is .Some(stream) && stream.listener is .Some(fd) && e.panel.kind != "resume" {
+                    if std.os.term_poll(fd.borrow().raw_fd(),1,0) > 0 {
+                        let command = ""
+                        let done = try { service_one(fd,stream.session,stream.socket,mut command)? } catch {
+                            std.os.Errno { .. } => false, std.Malformed { .. } => false
+                        }
+                        if done {
+                            if command.is_empty() { return "/quit" }
+                            e.remote = true
+                            return command
+                        }
+                    }
+                }
+                continue
+            }
+        }
+        let k = read_key(mut e)?
+        if control.is_some() { TerminalReports.status(.Idle) }
+        if !e.ui.enabled && (k.code == "page-up" || k.code == "page-down") && e.panel.kind.is_empty() {
+            review(mut e)?
+            e.dirty = true
+            continue
+        }
+        let action = editor_key(mut e,k,false)
+        if action == "shutdown" { return "/quit" }
+        if action == "cleared" { return "" }
+        if action == "submit" || action == "follow" { return take_prompt(mut e) }
+        if action.starts_with("/") { return action }
+    }
+}
+fn restore() needs { std.os.Libc, std.sys.Stdio } {
+    let _ = std.os.term_exit_finish_for(1,1)
+    restore_display("\x1b[?2004l")
+}
+fn compose(mut e: Editor, tty: bool, mut pending: str, control: Option<view RunStream> = .None) -> str needs { std.os.Libc, std.sys.Stdio, TerminalReports, ModelPicker } fails { std.sys.IoError, std.Malformed } {
+    if !e.ui.enabled { cue(tty)? }
+    if !tty || std.os.term_exit_enter_raw(0,1) != 0 { return input(mut pending)? }
+    errdefer { restore() }
+    e.dirty = true
+    draw_editor(mut e,false)?
+    std.sys.Stdio.write_out("\x1b[?2004h")?
+    let text = edit_input(mut e,control)?
+    if control.is_some() { end_watch(true) } else { restore() }
+    if !e.ui.enabled {
+        let shown = if text.trim().starts_with("/secret") { "[hidden]" } else { visible(text) }
+        std.sys.Stdio.write_out("\r\x1b[2K  \x1b[38;5;80m❯\x1b[0m $shown\n")?
+    }
+    text
+}
+test "editor line boundaries, history draft, and deletion shortcuts" {
+    let e = editor()
+    save_history(mut e,"/help")
+    e.draft = Draft { text: "one\ntwo\nthree", pos: 5 }
+    for code in ["ctrl-p","ctrl-n","kill","kill","ctrl-d"] { let _ = editor_key(mut e,stroke(code),false) }
+    assert e.draft.text == "one\nthree" && e.draft.pos == 5
+    edit_draft(mut e.draft,stroke("home"))
+    assert e.draft.pos == 4
+    edit_draft(mut e.draft,stroke("clear"))
+    assert e.draft.text.is_empty()
+}
+test "only explicit approval keys decide a pending tool" {
+    let e = editor()
+    e.pending = "bash"
+    for value in ["y","n"] { assert editor_key(mut e,Stroke { code: "text", text: value.clone() },true) == "" }
+    assert e.draft.text == "yn"
+    assert editor_key(mut e,stroke("interrupt"),true) == "cleared"
+    assert editor_key(mut e,stroke("f2"),true) == "" && e.details
+    assert editor_key(mut e,Stroke { code: "paste", text: "y" },true) == ""
+    assert editor_key(mut e,stroke("wheel-down"),true) == "" && e.detail_offset == 3
+    assert editor_key(mut e,Stroke { code: "text", text: "n" },true) == "deny"
+    assert editor_key(mut e,stroke("f2"),true) == "" && !e.details
+    assert editor_key(mut e,stroke("ctrl-n"),true) == "deny"
+    assert editor_key(mut e,stroke("allow"),true) == "allow"
+    assert editor_key(mut e,stroke("esc"),true) == "stop"
+}
+test "completion dismissal, exact matches and bounded recall" {
+    let e = editor()
+    for i in 0..105 { save_history(mut e,"prompt $i") }
+    assert e.history.len() == 100 && e.history[0] == "prompt 5"
+    e.draft = filled("/model")
+    assert suggestions(e)[0].command == "/model"
+    assert editor_key(mut e,stroke("enter"),false) == "submit"
+    e.draft = filled("/")
+    assert suggestions(e).len() == 5
+    assert editor_key(mut e,stroke("esc"),false) == "" && suggestions(e).is_empty()
+    assert editor_key(mut e,stroke("up"),false) == "" && e.draft.text == "prompt 104"
+    assert editor_key(mut e,stroke("down"),false) == "" && e.draft.text == "/"
+    assert editor_key(mut e,stroke("esc"),true) == "stop"
+}

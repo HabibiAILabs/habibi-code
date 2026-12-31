@@ -1,0 +1,191 @@
+namespace habibi_blood
+
+@derive(Copy)
+struct InvalidArguments {}
+@derive(Copy)
+struct IncompleteReply {}
+extern service WorkingDir { fn change(path: std.ffi.CStr) -> i32 = "chdir"; }
+fn change_workspace(path: str) needs { WorkingDir } fails { InvalidArguments, std.Malformed } {
+    provide { std.mem.Arena } {
+        if WorkingDir.change(std.ffi.CStr.from_str(path)?) != 0 { fail InvalidArguments {} }
+    }
+}
+struct Options {
+    provider: str = ""
+    model: str = ""
+    url: str = ""
+    prompt: str = ""
+    cwd: str = ""
+    path: str = ""
+    resume: bool = false
+    ephemeral: bool = false
+    rpc: bool = false
+    yolo: bool = false
+    listing: bool = false
+    writable: bool = false
+    mcp: bool = true
+    code: bool = true
+    server: str = ""
+    sticky: bool = true
+    dirs: Vec<str> = []
+    sources: Vec<str> = []
+}
+fn parse_options(args: Vec<str>) -> Options fails { InvalidArguments } {
+    let opt = Options {}
+    let i: u64 = 0
+    if !args.is_empty() && args[0] == "models" {
+        opt.listing = true
+        opt.provider = if args.len() == 1 { "all" } else { args[1].clone() }
+        i = 2
+    }
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1
+        if opt.listing && flag != "--ollama-url" { fail InvalidArguments {} }
+        if flag == "--workspace-write" { opt.writable = true; continue }
+        if flag == "--rpc" { opt.rpc = true; continue }
+        if flag == "--ephemeral" { opt.ephemeral = true; continue }
+        if flag == "--yolo" { opt.yolo = true; continue }
+        if flag == "--no-mcp" { opt.mcp = false; continue }
+        if flag == "--no-codemode" { opt.code = false; continue }
+        if flag == "--agents" { opt.sources.push("AGENTS.md"); continue }
+        if flag == "--no-sticky-skills" { opt.sticky = false; continue }
+        if i >= args.len() || args[i].trim().is_empty() { fail InvalidArguments {} }
+        let value = args[i].clone()
+        i += 1
+        if flag == "--cwd" && opt.cwd.is_empty() { opt.cwd = value }
+        else if flag == "--mcp-stdio" && value.starts_with("/") && opt.server.is_empty() { opt.server = value }
+        else if flag == "--skill" { opt.sources.push(skill_path(value)?) }
+        else if flag == "--skill-dir" { opt.dirs.push(value) }
+        else if flag == "--context" { opt.sources.push(value) }
+        else if flag == "--ollama-url" && opt.url.is_empty() { opt.url = ollama_url(value)? }
+        else if flag == "--model" && opt.model.is_empty() { opt.model = value }
+        else if (flag == "-p" || flag == "--prompt") && opt.prompt.is_empty() { opt.prompt = value }
+        else if opt.path.is_empty() && (flag == "--session" || flag == "--resume") && (value.ends_with(".bloodlog") || value.ends_with(".jsonl")) {
+            opt.resume = flag == "--resume"
+            opt.path = value
+        } else if flag == "--provider" && opt.provider.is_empty() { opt.provider = value }
+        else { fail InvalidArguments {} }
+    }
+    // Preserve the provider key used in Rust-compatible journals.
+    if opt.provider == "chatgpt" || opt.provider == "openai" { opt.provider = "codex" }
+    if opt.resume && opt.path.ends_with(".jsonl") {
+        if !opt.cwd.is_empty() || !opt.model.is_empty() || !opt.url.is_empty() || !opt.dirs.is_empty() || !opt.sticky || !opt.sources.is_empty() || !opt.provider.is_empty() { fail InvalidArguments {} }
+    }
+    if opt.ephemeral && !opt.path.is_empty() { fail InvalidArguments {} }
+    if !opt.mcp && !opt.server.is_empty() { fail InvalidArguments {} }
+    if opt.provider == "codex-app" {
+        if opt.path.ends_with(".jsonl") || !opt.server.is_empty() || opt.yolo || !opt.url.is_empty() || !opt.dirs.is_empty() || !opt.sticky || !opt.mcp || !opt.code { fail InvalidArguments {} }
+    } else if opt.writable { fail InvalidArguments {} }
+    opt
+}
+fn app_version() -> str { "0.10.0" }
+fn help() -> str {
+    let text = "Habibi Blood ${app_version()}"
+    text.push(r#"
+  habibi-blood login chatgpt [PROFILE] [--consent]
+  habibi-blood accounts chatgpt | logout chatgpt [PROFILE]
+  habibi-blood login|logout claude
+  habibi-blood models [ollama|chatgpt|claude]
+  chatgpt uses your ChatGPT plan with permission. Aliases: openai, codex.
+  habibi-blood mcp list | add NAME JSON | remove|enable|disable|logout NAME
+  habibi-blood mcp login NAME [--client-id ID] [--scope SCOPE] [--callback-port PORT]
+  habibi-blood [--provider ollama|chatgpt|claude] [--cwd DIR] [--model NAME]
+    [--ollama-url URL] [--agents] [--context FILE] [--skill NAME] [--skill-dir DIR]
+    [--no-sticky-skills] [--no-codemode] [--no-mcp | --mcp-stdio ABSOLUTE_EXECUTABLE]
+    [--session NEW.jsonl | --resume FILE.jsonl | --ephemeral] [-p PROMPT] [--rpc] [--yolo]
+  Tools and user-configured MCP servers run unsandboxed. --yolo skips tool approvals.
+  TUI: Enter submit/steer · Alt-Enter follow-up · Ctrl-Enter/Ctrl-J newline
+  Ctrl-Y allow · Ctrl-N deny · F2 inspect · Esc stop · Ctrl-C clear, cancel or quit
+  /help · /settings · /model · /inspect · /resume · /preview · /secret · /mcp
+  Legacy: --provider codex-app [--workspace-write] [--resume FILE.bloodlog]
+"#)
+    text
+}
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let vault = std.sync.Shared.new_mutex<Vault>(empty_vault())
+    defer std.sync.Shared.release_mutex<Vault>(move vault)
+    provide {
+        Http, WorkingDir, std.os.Libc, std.sys.FsSys, TerminalSys, QuickJs, Signatures, OpenAIKeys, LocalChatGPT,
+        LocalAccounts, Frontend, NativeAi, LocalModelPicker, WorkspaceTools, JsonlSessions, WorkspaceSessions,
+        LocalSettings, LocalShell, LocalFiles, LocalSkills, UserMcpSettings, LocalMcpAuth, ConnectedMcp,
+        MemorySecrets(vault), VaultMenu(vault), EmbeddedJs, RexReports, SystemClipboard
+    } {
+        try { TerminalReports.initialize()?; start()?; 0 } catch {
+            ProviderError { message } => { std.sys.Stdio.eprintln(message); 1 },
+            InvalidArguments { .. } => { std.sys.Stdio.eprintln("Invalid arguments, configuration or session. See habibi-blood --help."); 2 },
+            CodexError { stage } => { std.sys.Stdio.eprintln("Legacy Codex app server: $stage"); 1 },
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("Operating system error $code"); 1 },
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("I/O error. Check paths and permissions."); 1 },
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("Invalid JSON data."); 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("Invalid text or path."); 1 },
+        }
+    }
+}
+fn start() needs { Ai, ModelPicker, Accounts, RunEvents, ToolHost, CodeMode, McpSettings, McpAuth, Mcp, Clipboard, SkillFiles, SecretMenu, SessionStore, SessionBrowser, SettingsStore, TerminalReports, WorkingDir, std.os.Libc, std.sys.FsSys, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs }
+    fails { CodexError, std.sys.IoError, std.Malformed, std.json.Bad, InvalidArguments, ProviderError, std.os.Errno } {
+    let args = std.os.args()
+    if !args.is_empty() && (args[0] == "--help" || args[0] == "-h") { std.sys.Stdio.write_out(help())?; return }
+    if !args.is_empty() && (args[0] == "--version" || args[0] == "-V") { std.sys.Stdio.write_out("habibi-blood ${app_version()}\n")?; return }
+    if !args.is_empty() && args[0] == "mcp" {
+        if args.len() < 2 || (args[1] != "login" && args[1] != "logout") {
+            std.sys.Stdio.write_out("${McpSettings.manage(args)?}\n")?
+            return
+        }
+        TerminalReports.status(.Login)
+        errdefer { TerminalReports.status(.Error) }
+        McpAuth.manage(args)?
+        TerminalReports.status(.Done)
+        return
+    }
+    if args.len() >= 2 && (args[0] == "login" || args[0] == "logout" || args[0] == "accounts") {
+        let name = if args[1] == "chatgpt" || args[1] == "openai" { "codex" } else { args[1].clone() }
+        let profile = ""
+        let consent = false
+        for i in 2..args.len() {
+            if args[i] == "--consent" && !consent && args[0] == "login" { consent = true }
+            else if profile.is_empty() && args[0] != "accounts" && plan_label(args[i]) { profile = args[i].clone() }
+            else { fail InvalidArguments {} }
+        }
+        if args[0] == "login" {
+            if name == "claude" { std.sys.Stdio.eprintln("Experimental Claude login. Shares private credentials with Habibi Code.") }
+            TerminalReports.status(.Login)
+        }
+        errdefer { TerminalReports.status(.Error) }
+        Accounts.authenticate(name,args[0],profile,consent)?
+        TerminalReports.status(.Done)
+        return
+    }
+    let opt = parse_options(args)?
+    if !opt.cwd.is_empty() { change_workspace(opt.cwd)? }
+    let context = ""
+    for source in opt.sources { context.push(attachment(source)?) }
+    if opt.provider == "codex-app" { legacy_start(opt,context)?; return }
+    let prefs = Preferences {}
+    let target = if opt.resume && opt.path.ends_with(".jsonl") {
+        ModelTarget { backend: Backend {}, model: "" }
+    } else { SettingsStore.select(opt,mut prefs)? }
+    if opt.listing { std.sys.Stdio.write_out(model_list(target.backend)?)?; return }
+    if target.backend.provider == "codex" && opt.model.is_empty() {
+        let choices = Ai.models(target.backend)?
+        if choices.is_empty() { fail ProviderError { message: "No models available on this ChatGPT plan." } }
+        let preferred = target.model.clone()
+        target.model = choices[0].slug.clone()
+        for item in choices { if item.slug == preferred { target.model = preferred; break } }
+    }
+    let skills = Skills { sticky: opt.sticky, loaded: Map.new() }
+    if !opt.dirs.is_empty() { skills.dirs = opt.dirs.clone() }
+    let session = Session { target, skills, limits: Limits {}, prefs, context, server: opt.server.clone() }
+    restrict_tools(mut session,opt)
+    let id = std.Uuid.v4()?.text()
+    let path = opt.path.clone()
+    if !opt.ephemeral && path.is_empty() { path = journal_path(id)? }
+    if !path.is_empty() && !path.starts_with("/") { path = "${workspace()?}/$path" }
+    let journal = SessionStore.open(path,opt.resume,mut session,mut id)?
+    errdefer { SessionStore.close(move journal) }
+    restrict_tools(mut session,opt)
+    SkillFiles.scan(mut session.skills)
+    if !opt.rpc && !opt.prompt.is_empty() && !path.is_empty() { std.sys.Stdio.eprintln("Session: ${visible(path)}") }
+    chat(mut session,mut journal,id,opt)?
+    SessionStore.close(move journal)
+}

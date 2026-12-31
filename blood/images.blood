@@ -1,0 +1,100 @@
+namespace habibi_blood
+fn kitty(data: [u8]) -> str {
+    let encoded = ""
+    std.enc.push_base64(mut encoded,data,data.len(),.Standard)
+    let output = ""
+    let i: u64 = 0
+    while i < encoded.len() {
+        let end = if i+4096 < encoded.len() { i+4096 } else { encoded.len() }
+        let more: u64 = if end < encoded.len() { 1 } else { 0 }
+        let opts = if i == 0 { "a=T,f=100,q=2," } else { "" }
+        output.push("\x1b_G${opts}m=$more;${encoded[i..end]}\x1b\\")
+        i = end
+    }
+    output
+}
+fn png_dim(b: [u8], at: u64) -> u64 {
+    b[at+2].to_u64()*256+b[at+3].to_u64()
+}
+fn preview_command(mut ed: Editor, prompt: str, tty: bool) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !prompt.starts_with("/image ") { return false }
+    let path = prompt[7..prompt.len()].trim()
+    if !tty || !allowed_path(path) { std.sys.Stdio.write_out("Use /image relative.png in a Kitty-compatible terminal.\n")?; return true }
+    let png = load_image(path)
+    let b = png.view_of()
+    if !png_header(b) { std.sys.Stdio.write_out("Cannot preview image. Use PNG, JPEG, WebP or GIF (8 MiB max).\n")? }
+    else {
+        let image = kitty(b)
+        if !ed.ui.enabled { std.sys.Stdio.write_out("$image\n")? }
+        ed.ui.graphics = false
+        remember(mut ed,"local preview",prompt)
+        cache_picture(mut ed.pics,image,prompt,png_dim(b,16),png_dim(b,20))
+    }
+    true
+}
+
+fn png_header(b: [u8]) -> bool {
+    b.len() >= 33 && b[0] == 137 && b[1] == 80 && b[2] == 78 && b[3] == 71 && b[4] == 13 && b[5] == 10 && b[6] == 26 && b[7] == 10 && b[16] == 0 && b[17] == 0 && b[18] < 32 && b[20] == 0 && b[21] == 0 && b[22] < 32 && png_dim(b,16) > 0 && png_dim(b,20) > 0
+}
+fn load_image(path: str) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Fs } {
+    if !local_file(path) { return std.bytes.Bytes.new() }
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path,8388608)? } catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+    if png_header(bytes.view_of()) { return bytes }
+    if bytes.len() < 12 || path.contains("[") || path.contains("]") || path.contains("%") || path.contains(":") { return std.bytes.Bytes.new() }
+    let format = if path.ends_with(".jpg") || path.ends_with(".jpeg") { "jpeg" } else if path.ends_with(".webp") { "webp" } else if path.ends_with(".gif") { "gif" } else { return std.bytes.Bytes.new() }
+    let program = if std.sys.Fs.exists("/usr/bin/magick") ?? false { "/usr/bin/magick" } else { "/usr/bin/convert" }
+    let cmd = std.sys.command(program)
+    for arg in ["-limit","memory","128MiB","-limit","disk","0","-limit","thread","2","$format:./$path[0]","-auto-orient","-thumbnail","1536x1536>","-strip","png:-"] { std.sys.arg(mut cmd,arg) }
+    cmd.timeout_ns = 6000000000
+    try {
+        let out = std.sys.run_bytes(cmd,8388608)?
+        if out.timed_out || out.truncated { std.bytes.Bytes.new() } else { std.bytes.Bytes.from_vec(move out.stdout) }
+    } catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+}
+fn image_input(path: str, remote: bool) -> str needs { std.sys.Fs, std.sys.Process } {
+    let png = load_image(path)
+    if !png_header(png.view_of()) || png.len() > 4194304 { return "" }
+    let url = ""
+    std.enc.push_base64(mut url,png.view_of(),png.len(),.Standard)
+    if remote { return ",{\"type\":\"image\",\"url\":\"data:image/png;base64,$url\"}" }
+    url
+}
+@derive(std.Json)
+struct Attachment { media_type: str, data: str }
+fn media(b: [u8]) -> str {
+    if b.len() >= 8 && b[0] == 137 && b[1] == 80 && b[2] == 78 && b[3] == 71 && b[4] == 13 && b[5] == 10 && b[6] == 26 && b[7] == 10 { return "image/png" }
+    if b.len() >= 3 && b[0] == 255 && b[1] == 216 && b[2] == 255 { return "image/jpeg" }
+    if b.len() >= 6 && b[0] == 71 && b[1] == 73 && b[2] == 70 && b[3] == 56 && (b[4] == 55 || b[4] == 57) && b[5] == 97 { return "image/gif" }
+    if b.len() >= 12 && b[0] == 82 && b[1] == 73 && b[2] == 70 && b[3] == 70 && b[8] == 87 && b[9] == 69 && b[10] == 66 && b[11] == 80 { return "image/webp" }
+    ""
+}
+fn provider_rows(history: Vec<ChatMessage>, mut vision: bool) -> str {
+    let rows: Vec<str> = []
+    for row in history {
+        match row {
+            .User { text, images } => {
+                if images.is_empty() { rows.push(wire("user",text)) }
+                else { rows.push("{\"role\":\"user\",\"content\":${std.json.encode(text)},\"images\":${std.json.encode(images)}}") }
+            },
+            .Assistant { reply } => {
+                for msg in reply.native { rows.push(std.json.encode(msg)) }
+            },
+            .Tool { id, name, output, images, .. } => {
+                rows.push("{\"role\":\"tool\",\"tool_name\":${std.json.encode(name)},\"content\":${std.json.encode(output)}}")
+                if images.is_empty() { continue }
+                let data = [item.data.clone() for item in images]
+                let caption = "Images from tool call $id:"
+                rows.push("{\"role\":\"user\",\"content\":${std.json.encode(caption)},\"images\":${std.json.encode(data)}}")
+                vision = true
+            },
+        }
+    }
+    std.text.join(rows,",")
+}
+fn model_vision(url: str, model: str) -> bool needs { Http } fails { std.Malformed, ProviderError, std.json.Bad } {
+    let check = "{\"model\":${std.json.encode(model)}}"
+    let caps = ollama_info(url,check)?
+    let supported = false
+    for cap in std.json.Cursor.new(caps).field("capabilities")?.decode<Vec<str>>()? { if cap == "vision" { supported = true } }
+    supported
+}

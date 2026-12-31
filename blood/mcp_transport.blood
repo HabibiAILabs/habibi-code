@@ -1,0 +1,170 @@
+namespace habibi_blood
+
+@derive(Copy)
+struct ProtocolError {}
+fn mcp_poll(mut stream: RunStream, deadline: u64) needs { RunEvents, std.sys.Clock } fails { ProviderError } {
+    RunEvents.poll(mut stream,false)?
+    if stream.cancelled() || std.sys.Clock.now() >= deadline { fail ProviderError { message: "MCP cancelled or timed out" } }
+}
+// Retain a partial frame across reads, including bytes after a response or ack.
+// Ordinary HTTP responses have their own decoder, separate from the live stream.
+fn feed(mut conn: Connection, mut decoder: Frames, input: [u8], web: bool) -> Option<str>
+    fails { ProtocolError, std.json.Bad, std.Malformed } {
+    if decoder.line.len()+decoder.event.len()+input.len > 8388608 { fail ProtocolError {} }
+    if decoder.json { decoder.line.push_bytes(input); return .None }
+    let reply: Option<str> = .None
+    for b in input {
+        if b == 13 { continue }
+        if b != 10 || decoder.json { decoder.line.push_byte(b); continue }
+        let line = decoder.line.to_str()?
+        if web && line.trim().starts_with("{") {
+            decoder.json = true
+            decoder.line.push_byte(10)
+            continue
+        }
+        decoder.line.clear()
+        let message = line.clone()
+        if web {
+            if line.starts_with("data:") { decoder.event.push("${line[5..line.len()]}\n") }
+            if !line.is_empty() || decoder.event.is_empty() { continue }
+            message = std.mem.take(mut decoder.event)
+        }
+        if !message.is_empty() && mcp_result(mut conn,message)? is .Some(result) {
+            if reply.is_some() { fail ProtocolError {} }
+            reply = .Some(result)
+        }
+    }
+    reply
+}
+fn feed_live(mut conn: Connection, input: [u8]) -> Option<str> fails { ProtocolError, std.json.Bad, std.Malformed } {
+    let parser = std.mem.replace(mut conn.incoming,frames())
+    let result = feed(mut conn,mut parser,input,!conn.server.url.is_empty())?
+    conn.incoming = parser
+    result
+}
+fn pipe_exchange(mut conn: Connection, mut child: std.sys.IoChild, mut stream: RunStream, body: str, deadline: u64, notify: bool)
+    -> str needs { RunEvents, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, ProtocolError, ProviderError } {
+    let line = std.bytes.Bytes.new()
+    line.push_str(body)
+    line.push_byte(10)
+    let pos: u64 = 0
+    while pos < line.len() {
+        mcp_poll(mut stream,deadline)?
+        let sent = try { child.write_some(line.view_of()[pos..line.len()])? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.Duration { ns: 5000000 }); continue }, _ => ?
+        }
+        pos += sent
+    }
+    if notify { return "" }
+    line.clear()
+    let total: u64 = 0
+    loop {
+        mcp_poll(mut stream,deadline)?
+        let n = try { child.read_stdout_within(mut line,20000000)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => { continue }, _ => ?
+        }
+        total += n
+        if n == 0 || total > 8388608 { fail ProtocolError {} }
+        if feed_live(mut conn,line.view_of())? is .Some(result) { return result }
+        line.clear()
+    }
+}
+fn web_exchange(mut conn: Connection, mut stream: RunStream, body: str, deadline: u64, notify: bool)
+    -> str needs { Http, RunEvents, McpAuth, std.sys.Clock } fails { ProviderError, ProtocolError, std.Malformed, std.json.Bad } {
+    let headers: Vec<str> = ["Accept: application/json, text/event-stream","Content-Type: application/json","Expect:","MCP-Protocol-Version: ${conn.version}"]
+    let token = McpAuth.token(conn.server)?
+    if !token.is_empty() {
+        if !safe_header(token) { fail ProtocolError {} }
+        headers.push("Authorization: Bearer $token")
+    }
+    if !conn.session.is_empty() { headers.push("Mcp-Session-Id: ${conn.session}") }
+    let listening = conn.state == "waiting"
+    let handle = start_http(conn.server.url,body,headers,if listening { 0 } else { 120 })?
+    defer { if handle != conn.listen { Http.close(handle) } }
+    let buf = std.bytes.Bytes.zeroed(65536)
+    let status: i32 = 0
+    let parser = frames()
+    let total: u64 = 0
+    loop {
+        mcp_poll(mut stream,deadline)?
+        let n = Http.next(handle,mut buf.slice_mut(0,65536),mut status)
+        if n < -1 || status >= 300 { fail ProviderError { message: "MCP HTTP request failed (HTTP $status)" } }
+        if n == 0 { continue }
+        if n == -1 {
+            if notify && status >= 200 { return "" }
+            if status == 200 && !parser.line.is_empty() && mcp_result(mut conn,parser.line.to_str()?)? is .Some(result) { return result }
+            fail ProtocolError {}
+        }
+        if total == 0 && (conn.serial == 1 || conn.state == "initializing") {
+            let id = std.bytes.Bytes.zeroed(1024)
+            let size = Http.session(handle,mut id.slice_mut(0,1024))
+            if size < 0 { fail ProtocolError {} }
+            if size > 0 {
+                conn.session = std.text.from_utf8_slice(id.view_of()[0..size.to_u64()])?
+                if !safe_header(conn.session) { fail ProtocolError {} }
+            }
+        }
+        total += n.to_u64()
+        if total > 8388608 { fail ProtocolError {} }
+        if feed(mut conn,mut parser,buf.view_of()[0..n.to_u64()],true)? is .Some(result) {
+            if listening && result == "ack" && conn.subscription != 0 {
+                conn.listen = handle
+                conn.incoming = parser
+            }
+            return result
+        }
+    }
+}
+fn mcp_exchange(mut conn: Connection, mut stream: RunStream, method: str, params: str, deadline: u64)
+    -> str needs { Http, RunEvents, std.sys.Clock, McpAuth, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, ProtocolError, ProviderError } {
+    let notify = method.starts_with("notifications/")
+    if !notify { conn.serial += 1 }
+    let id = if notify { "" } else { ",\"id\":${conn.serial}" }
+    let payload = if conn.version == "2026-07-28" { modern_params(params,conn.serial) } else { params.clone() }
+    let body = "{\"jsonrpc\":\"2.0\"$id,\"method\":\"$method\",\"params\":$payload}"
+    if !conn.server.url.is_empty() { return web_exchange(mut conn,mut stream,body,deadline,notify)? }
+    let .Some(child) = conn.child.take() else { fail ProtocolError {} }
+    errdefer { child.abort() }
+    let result = pipe_exchange(mut conn,mut child,mut stream,body,deadline,notify)?
+    match move std.mem.replace(mut conn.child,.Some(move child)) { .Some(prior) => prior.abort(), .None => () }
+    result
+}
+
+// Drain at model request boundaries. Never update the tools behind an outstanding
+// approval, and never pass notification parameters through to the model.
+fn drain_notifications(mut conn: Connection) -> bool needs { Http, std.sys.Process }
+    fails { ProtocolError, std.json.Bad, std.Malformed } {
+    if conn.listen != 0 {
+        let buf = std.bytes.Bytes.zeroed(65536)
+        let status: i32 = 0
+        for i in 0..128 {
+            let n = Http.next(conn.listen,mut buf.slice_mut(0,65536),mut status)
+            if n == 0 { return true }
+            if n < 0 { return false }
+            if feed_live(mut conn,buf.view_of()[0..n.to_u64()])?.is_some() { fail ProtocolError {} }
+            if conn.subscription == 0 {
+                Http.close(conn.listen)
+                conn.listen = 0
+                return true
+            }
+        }
+        return false
+    }
+    if !conn.server.url.is_empty() { return true }
+    let .Some(child) = conn.child.take() else { return false }
+    errdefer { child.abort() }
+    let chunk = std.bytes.Bytes.new()
+    let alive = false
+    for i in 0..128 {
+        let n = try { child.read_stdout_within(mut chunk,if i == 0 { 5000000 } else { 0 })? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => { alive = true; break },
+            std.sys.IoError { .. } => { break }
+        }
+        if n == 0 { break }
+        if feed_live(mut conn,chunk.view_of())?.is_some() { fail ProtocolError {} }
+        chunk.clear()
+    }
+    match move std.mem.replace(mut conn.child,.Some(move child)) { .Some(prior) => prior.abort(), .None => () }
+    alive
+}

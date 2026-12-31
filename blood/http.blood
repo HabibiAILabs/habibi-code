@@ -1,0 +1,41 @@
+namespace habibi_blood
+
+// Errors crossing the provider boundary must never contain response bodies,
+// headers, callback URLs, or the contents of a credential file.
+struct ProviderError { message: str }
+extern service Http {
+    fn open(url: std.ffi.CStr, body: [u8], timeout: i32) -> u64 = "hb_http_open";
+    fn header(handle: u64, value: std.ffi.CStr) -> i32 = "hb_http_header";
+    fn session(handle: u64, mut dest: [u8]) -> i32 = "hb_http_session";
+    fn request_id(handle: u64, mut dest: [u8]) -> i32 = "hb_http_request_id";
+    fn next(handle: u64, mut buf: [u8], mut status: i32) -> i32 = "hb_http_next";
+    fn close(handle: u64) = "hb_http_close";
+}
+fn start_http(url: str, body: str, headers: Vec<str>, timeout: i32) -> u64 needs { Http } fails { ProviderError, std.Malformed } {
+    provide { std.mem.Arena } {
+        let handle = Http.open(std.ffi.CStr.from_str(url)?,body,timeout)
+        if handle == 0 { fail ProviderError { message: "Cannot initialize HTTP transfer" } }
+        errdefer { Http.close(handle) }
+        for line in headers {
+            if line.contains("\r") || line.contains("\n") || Http.header(handle,std.ffi.CStr.from_str(line)?) == 0 {
+                fail ProviderError { message: "Invalid HTTP header" }
+            }
+        }
+        handle
+    }
+}
+fn token_post(url: str, body: str, mime: str, registration: bool = false) -> str needs { Http } fails { ProviderError, std.Malformed } {
+        let handle = start_http(url,body,["Content-Type: $mime","Accept: application/json","User-Agent: habibi-blood/${app_version()}"],30)?
+        defer Http.close(handle)
+        let result = std.bytes.Bytes.new()
+        let buf = std.bytes.Bytes.zeroed(65536)
+        let status: i32 = 0
+        loop {
+            let n = Http.next(handle,mut buf.slice_mut(0,65536),mut status)
+            if n == -1 && (status == 200 || (registration && status == 201)) { return result.to_str()? }
+            if n < 0 || status >= 300 || result.len()+n.to_u64() > 65536 {
+                fail ProviderError { message: "OAuth request failed (HTTP $status). Check login and network." }
+            }
+            result.push_bytes(buf.view_of()[0..n.to_u64()])
+        }
+}

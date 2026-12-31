@@ -1,0 +1,193 @@
+namespace habibi_blood
+
+// A run owns its controller. The AI and tools can publish events and check for
+// cancellation without knowing how JSON Lines or the terminal are implemented.
+pub linear struct RunStream {
+    session: str
+    socket: str
+    rpc: bool
+    listener: Option<std.os.Fd>
+    q: RunQueue
+    paint: Paint
+    watching: bool = false
+}
+fn RunStream.cancelled(stream: RunStream) -> bool { !stream.q.cancel.is_empty() }
+fn RunStream.has_steering(stream: RunStream) -> bool { !stream.q.steer.is_empty() }
+fn RunStream.take_steering(mut stream: RunStream) -> Vec<str> { std.mem.take(mut stream.q.steer) }
+pub enum RunEvent {
+    Delta { text: str },
+    Retry { attempt: u64, delay: u64 },
+    Steering { text: str },
+    Started { call: SavedCall },
+    Finished { id: str, output: str, failed: bool },
+}
+pub service RunEvents {
+    fn checkpoint(mut stream: RunStream, session: Session);
+    fn begin(mut stream: RunStream);
+    fn poll(mut stream: RunStream, steer: bool) fails { ProviderError };
+    fn publish(mut stream: RunStream, event: RunEvent) fails { ProviderError };
+    fn end(mut stream: RunStream);
+    fn approve(mut stream: RunStream, call: SavedCall) -> bool fails { ProviderError };
+}
+layer Frontend: RunEvents needs { TerminalReports, ModelPicker, Clipboard, SecretMenu, std.os.Libc, std.sys.Stdio, std.sys.Process, std.sys.Fs } {
+    fn checkpoint(mut stream: RunStream, session: Session) {
+        if !stream.q.keyboard { return }
+        if stream.q.ed.ui.enabled {
+            if stream.q.ed.panel.kind != "inspect" { stream.q.ed.snapshot = inspection(session) }
+            stream.q.ed.ui.used = context_size(session.history)+skill_context(session.skills).len()+session.context.len()
+        } else {
+            stream.q.settings = settings_text(session)
+            stream.q.preview = active_preview(session)
+        }
+    }
+    fn begin(mut stream: RunStream) {
+        stream.watching = stream.q.keyboard && std.os.term_exit_enter_raw(0,1) == 0
+        stream.paint = painter(stream.q.keyboard)
+        stream.paint.retained = stream.q.ed.ui.enabled
+        stream.q.ed.dirty = true
+    }
+    fn poll(mut stream: RunStream, steer: bool) fails { ProviderError } {
+        try {
+            if stream.watching {
+                TerminalReports.refresh()
+                watch_keys(mut stream.q,if steer { .Local } else { .LocalBusy })?
+                service_panels(mut stream.q)
+            }
+            if stream.q.cancel.is_empty() { pump(mut stream.q,stream.listener,stream.session,stream.socket,stream.rpc)? }
+        } catch { _ => { fail ProviderError { message: "Run control input failed" } } }
+    }
+    fn publish(mut stream: RunStream, event: RunEvent) fails { ProviderError } {
+        if stream.q.keyboard {
+            if event is .Delta { TerminalReports.status(.Responding) }
+            if event is .Started { TerminalReports.status(.Tool) }
+            if event is .Finished { TerminalReports.status(.Thinking) }
+        }
+        try { display_event(mut stream,event)? } catch {
+            std.sys.IoError { .. } => { fail ProviderError { message: "Run event output failed" } }
+        }
+    }
+    fn end(mut stream: RunStream) {
+        end_watch(stream.watching)
+        stream.watching = false
+        try { flush_text(mut stream.paint)? } catch { std.sys.IoError { .. } => { stream.q.cancel = "stop" } }
+        transfer_gallery(mut stream.q.pics,mut stream.paint.pics)
+        if !stream.q.ed.live_text.is_empty() {
+            let body = std.mem.take(mut stream.q.ed.live_text)
+            if body.starts_with("## Habibi\n") { remember(mut stream.q.ed,"Habibi",body[10..body.len()]) }
+            else { remember(mut stream.q.ed,"Habibi",body) }
+        }
+    }
+    fn approve(mut stream: RunStream, call: SavedCall) -> bool fails { ProviderError } {
+        try {
+            if stream.rpc {
+                let decision = permission(mut stream.q,stream.session,call.id,std.json.encode(call),stream.listener,stream.socket)?
+                if decision == "stop" || decision == "shutdown" { stream.q.cancel = decision; return false }
+                return decision == "allow"
+            }
+            if !stream.q.keyboard { return false }
+            TerminalReports.status(.Permission)
+            let result = terminal_approval(mut stream,call.id,"${call.name}\n${std.json.encode_pretty(call.arguments)}")?
+            stream.q.ed.pending = ""
+            stream.q.ed.details = false
+            stream.q.ed.dirty = true
+            result
+        } catch { _ => { fail ProviderError { message: "Approval input failed" } } }
+    }
+}
+fn service_panels(mut q: RunQueue) needs { ModelPicker, Clipboard, SecretMenu } {
+    poll_models(mut q.ed)
+    if q.ed.panel.intent.is_empty() { return }
+    let command = std.mem.take(mut q.ed.panel.intent)
+    q.ed.dirty = true
+    if q.ed.panel.kind == "preview" && command == "copy" { copy_preview(mut q.ed) }
+    if q.ed.panel.kind == "secret" {
+        if q.secure {
+            if command == "/secret clear" || command.starts_with("/secret clear ") {
+                q.local_commands.push(command)
+                q.cancel = "stop"
+                q.ed.panel = Panel {}
+            } else { q.ed.panel.error = "Secure operation in progress. Stop it before opening secrets." }
+            return
+        }
+        if command != "/secret" && command != "/secret list" { q.ed.panel.error = SecretMenu.active(command) }
+        q.ed.panel.entries = secret_entries(SecretMenu.names())
+        if q.ed.panel.selected >= q.ed.panel.entries.len() { q.ed.panel.selected = 0 }
+    }
+}
+fn terminal_approval(mut stream: RunStream, key: str, packet: str) -> bool
+    needs { TerminalReports, ModelPicker, Clipboard, SecretMenu, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    if std.os.term_exit_enter_raw(0,1) != 0 { return false }
+    defer end_watch(true)
+    let preview = if packet.len() > 24576 { "${packet[0..std.text.floor_char_boundary(packet,24576)]}\n… [truncated at 24 KiB]" } else { packet.clone() }
+    stream.q.ed.pending = preview.clone()
+    stream.q.ed.dirty = true
+    if stream.q.ed.ui.enabled {
+        remember(mut stream.q.ed,"Approval required",fit_bar(preview,240))
+        draw_editor(mut stream.q.ed,true)?
+    } else { std.sys.Stdio.write_out("\r\n${visible(preview)}\r\nAllow once? Ctrl-Y yes · Ctrl-N no · F2 inspect · Esc stop\r\n")? }
+    loop {
+        TerminalReports.refresh()
+        if stream.listener is .Some(fd) && std.os.term_poll(fd.borrow().raw_fd(),1,0) > 0 {
+            let reply = try { socket_approval(mut stream.q,fd,stream.session,stream.socket,key)? } catch {
+                std.os.Errno { .. } => { continue }, std.Malformed { .. } => { continue }, std.json.Bad { .. } => { continue }
+            }
+            if reply == "allow" { return true }
+            if reply == "deny" { return false }
+            if reply == "shutdown" || reply == "stop" { stream.q.cancel = reply; return false }
+        }
+        let _ = key_ready(stream.q.ed,40)
+        let reply = live_input(mut stream.q,.Local)?
+        service_panels(mut stream.q)
+        if reply == "allow" { return true }
+        if reply == "deny" { return false }
+    }
+}
+fn display_event(mut stream: RunStream, event: RunEvent) needs { std.os.Libc, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    if stream.q.ed.ui.enabled {
+        if !(event is .Delta) || std.perf.now_ns()-stream.q.ed.ui.last >= 33000000 { stream.q.ed.dirty = true }
+        match event {
+            .Delta { text } => {
+                stream.q.ed.ui.activity = "Responding"
+                if stream.q.ed.live_text.is_empty() { stream.q.ed.live_text = "## Habibi\n" }
+                stream.q.ed.live_text.push(visible(text))
+                if stream.q.ed.live_text.len() > 262144 {
+                    let n = stream.q.ed.live_text.len()
+                    let cut = std.text.floor_char_boundary(stream.q.ed.live_text,n-196608)
+                    stream.q.ed.live_text = stream.q.ed.live_text[cut..n].clone()
+                }
+                stream_text(mut stream.paint,text)?
+            },
+            .Steering { text } => { remember(mut stream.q.ed,"You · steering",text) },
+            .Started { call } => {
+                stream.q.ed.ui.activity = "Executing tool call: ${call.name}"
+                remember(mut stream.q.ed,"› ${call.name}",fit_bar(std.json.encode(call.arguments),160))
+            },
+            .Finished { output, failed, .. } => {
+                stream.q.ed.ui.activity = "Thinking"
+                remember(mut stream.q.ed,if failed { "Error" } else { "Result" },fit_bar(output,160))
+            },
+            .Retry { attempt, delay } => { remember(mut stream.q.ed,"Retry","Provider unavailable. Retrying in $delay seconds ($attempt/5).") },
+        }
+        return
+    }
+    match event {
+        .Delta { text } => {
+            if stream.rpc { rpc_delta(text)? } else { stream_text(mut stream.paint,text)? }
+        },
+        .Retry { attempt, delay } => {
+            if stream.rpc { std.sys.Stdio.write_out("{\"event\":\"provider_retry\",\"retry\":$attempt,\"max_retries\":5,\"delay_secs\":$delay}\n")? }
+            else { std.sys.Stdio.eprintln("Provider unavailable. Retrying in $delay seconds ($attempt/5).") }
+        },
+        .Steering { text } => {
+            if stream.rpc { std.sys.Stdio.write_out("{\"event\":\"steering_applied\",\"text\":${std.json.encode(text)}}\n")? }
+            else { std.sys.Stdio.write_out("\n↳ ${visible(text)}\n")? }
+        },
+        .Started { call } => {
+            if stream.rpc { std.sys.Stdio.write_out("{\"event\":\"tool_started\",\"call\":${std.json.encode(call)}}\n")? }
+            else if stream.q.keyboard { std.sys.Stdio.write_out("\n  ↳ ${visible(call.name)}\n")? }
+        },
+        .Finished { id, output, failed } => {
+            if stream.rpc { std.sys.Stdio.write_out("{\"event\":\"tool_finished\",\"call_id\":${std.json.encode(id)},\"output\":${std.json.encode(output)},\"is_error\":$failed}\n")? }
+        },
+    }
+}

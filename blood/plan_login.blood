@@ -1,0 +1,72 @@
+namespace habibi_blood
+
+fn open_signin(link: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { return }
+    if std.sys.Env.var_non_empty("DISPLAY").is_none() && std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_none() { return }
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stdout = .Null
+    opts.stderr = .Null
+    let child = std.sys.spawn_io(std.sys.argv_command(["/usr/bin/xdg-open",link.clone()]),opts) ?? { return }
+    let result = child.detach()
+    match move result {
+        .Ok(_) => (),
+        .Err(problem) => match move problem { std.sys.IoDetachError { child, .. } => child.abort() },
+    }
+}
+fn plan_login(host: str, old: PlanProfile, consent: bool) -> PlanProfile
+    needs { Http, OpenAIIdentity, std.sys.Random, std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process }
+    fails { std.os.Errno, std.sys.IoError, ProviderError, std.Malformed, std.json.Bad, InvalidArguments } {
+    let listener = std.os.tcp_listen(0x7f000001,0,4)?
+    defer drop_socket(move listener)
+    let origin = "http://127.0.0.1:${std.os.port_of(listener)?}"
+    let path = "/auth/callback"
+    let redirect = "$origin$path"
+    let scope = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+    let client = old.client_id.clone()
+    for attempt in 0..2 {
+        let state = std.enc.base64_str(std.sys.Random.bytes(32)?.view_of(),.UrlNoPad)
+        let verifier = std.enc.base64_str(std.sys.Random.bytes(32)?.view_of(),.UrlNoPad)
+        let nonce = std.enc.base64_str(std.sys.Random.bytes(32)?.view_of(),.UrlNoPad)
+        let challenge = std.enc.base64_str(std.crypto.sha256(verifier),.UrlNoPad)
+        let options = CallbackOptions { plan: true, expected: client.clone() }
+        let registration = if client.is_empty() { "dynamic_agent_client&agent_name_hint=${form("Habibi Blood")}" } else { form(client) }
+        let url = "https://auth.openai.com/api/accounts/authorize?client_id=$registration&ext_agent_host_id=${form(host)}&response_type=code&redirect_uri=${form(redirect)}&scope=${form(scope)}&resource=${form("https://api.openai.com/v1")}&state=$state&nonce=$nonce&code_challenge_method=S256&code_challenge=$challenge"
+        if consent && !client.is_empty() { url.push("&prompt=consent") }
+        // The ID-token hint belongs only in the browser redirect to OpenAI.
+        // Never print it, log it, or pass it in a process argument.
+        if !old.id_token.is_empty() {
+            options.start_path = "/start/${std.enc.base64_str(std.sys.Random.bytes(32)?.view_of(),.UrlNoPad)}"
+            options.authorize = "$url&id_token_hint=${form(old.id_token)}"
+            url = "$origin${options.start_path}"
+        }
+        std.sys.Stdio.write_out("Continue with ChatGPT · ${old.label}. Allow “Use your ChatGPT plan” to run models. Open this URL to sign in:\n$url\n")?
+        open_signin(url)
+        let reply = wait_login(listener,path,redirect,state,options)?
+        client = reply.client
+        let fields = "grant_type=authorization_code&code=${form(reply.code)}&redirect_uri=${form(redirect)}&code_verifier=$verifier"
+        let result = plan_exchange(client,fields)?
+        if result.status == 200 { return plan_tokens(result.body,old,client,nonce)? }
+        if attempt == 0 && result.status == 400 && token_error(result.body) == "invalid_grant" {
+            std.sys.Stdio.eprintln("Authorization code expired. Restarting with the issued ChatGPT registration.")
+            continue
+        }
+        fail ProviderError { message: "ChatGPT token exchange failed (HTTP ${result.status}). Please start sign-in again." }
+    }
+    fail InvalidArguments {}
+}
+test "ChatGPT callbacks bind the issued client to a single attempt" {
+    let path = "/auth/callback"
+    let args = "$path?state=abc&code=x"
+    let fresh = CallbackOptions { plan: true }
+    let known = CallbackOptions { plan: true, expected: "oaiapp_1" }
+    assert parse_callback("$args&client_id=oaiapp_1",path,"abc",fresh)?.client == "oaiapp_1"
+    assert parse_callback(args,path,"abc",known)?.client == "oaiapp_1"
+    assert parse_callback(args,path,"abc",fresh)?.code.is_empty()
+    assert parse_callback("$args&client_id=dynamic_agent_client",path,"abc",fresh)?.code.is_empty()
+    assert parse_callback("$args&client_id=oaiapp_2",path,"abc",known)?.code.is_empty()
+    assert parse_callback("$args&error=access_denied",path,"abc",known)?.code.is_empty()
+    let duplicate: Option<Callback> = try parse_callback("$args&client_id=x&client_id=y",path,"abc",fresh)
+    let bare: Option<Callback> = try parse_callback("x#abc",path,"abc",fresh)
+    assert duplicate.is_none() && bare.is_none()
+}

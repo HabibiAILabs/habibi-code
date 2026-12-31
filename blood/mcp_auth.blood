@@ -1,0 +1,168 @@
+namespace habibi_blood
+
+// The transport only asks for credentials for the configured resource. OAuth
+// grants are keyed by the full endpoint, independently of the local server name.
+service McpAuth {
+    fn token(server: ServerConfig) -> str fails { ProviderError };
+    fn manage(args: Vec<str>) fails { ProviderError };
+}
+layer LocalMcpAuth: McpAuth needs { Http, McpSettings, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.sys.Random } {
+    fn token(server: ServerConfig) -> str fails { ProviderError } {
+        if !server.bearer.is_empty() {
+            let value = std.sys.Env.var(server.bearer) ?? ""
+            if !safe_header(value) { fail ProviderError { message: "MCP ${server.name}: missing or invalid bearer variable." } }
+            return value
+        }
+        try {
+            let dir = "${config_home()?}-blood/mcp-auth"
+            let key = std.enc.hex_32(std.crypto.sha256(server.url))
+            if !std.sys.Fs.exists("$dir/$key.json")? { return "" }
+            mcp_access(dir,key,server.url)?
+        } catch { _ => { fail ProviderError { message: "MCP ${server.name}: private login unavailable. Run habibi-blood mcp login ${server.name}." } } }
+    }
+    fn manage(args: Vec<str>) fails { ProviderError } {
+        try {
+            if args.len() < 3 || (args[1] != "login" && args[1] != "logout") { fail InvalidArguments {} }
+            for server in McpSettings.servers()? {
+                if server.name != args[2] || server.url.is_empty() { continue }
+                let dir = "${config_home()?}-blood/mcp-auth"
+                let key = std.enc.hex_32(std.crypto.sha256(server.url))
+                if args[1] == "logout" && args.len() == 3 {
+                    let lock = auth_lock(dir,key)?
+                    defer drop_socket(move lock)
+                    try { std.os.unlink("$dir/$key.json")? } catch {
+                        std.os.Errno { code } => { if code != std.os.ENOENT { fail InvalidArguments {} } }
+                    }
+                    std.sys.Stdio.write_out("Removed local MCP login for ${server.name}.\n")?
+                    return
+                }
+                if !server.bearer.is_empty() || args[1] != "login" { fail InvalidArguments {} }
+                let grant = mcp_login(server.url,args)?
+                let lock = auth_lock(dir,key)?
+                defer drop_socket(move lock)
+                store_mcp_grant(dir,key,grant)?
+                std.sys.Stdio.write_out("Saved MCP login for ${server.name}. Connection will be tested on the next prompt.\n")?
+                return
+            }
+            fail InvalidArguments {}
+        } catch {
+            ProviderError { message } => { fail ProviderError { message } },
+            _ => { fail ProviderError { message: "MCP OAuth failed. Check HTTP server name, options, OAuth metadata and private storage. Bearer-token servers do not use login." } }
+        }
+    }
+}
+@derive(std.Json)
+struct McpGrant {
+    resource: str
+    issuer: str
+    endpoint: str
+    client: str
+    access: str = ""
+    refresh: str = ""
+    expires: u64 = 0
+}
+fn store_mcp_grant(dir: str, key: str, grant: McpGrant) needs { std.os.Libc, std.sys.Random } fails { std.os.Errno, InvalidArguments } {
+    let data = std.json.encode(grant)
+    if data.len() > 131072 { fail InvalidArguments {} }
+    save_private(dir,"$key.json",data)?
+}
+fn mcp_origin(url: str) -> str fails { InvalidArguments } {
+    let base = mcp_url(url)?
+    let start: u64 = if base.starts_with("https://") { 8 } else { 7 }
+    let end = base.find_from("/",start) ?? base.len()
+    base[0..end].clone()
+}
+fn mcp_endpoint(url: str, issuer: str) -> str fails { InvalidArguments } {
+    if mcp_origin(url)? != mcp_origin(issuer)? { fail InvalidArguments {} }
+    url.clone()
+}
+fn mcp_exchange_grant(mut grant: McpGrant, fields: str) needs { Http, std.sys.Clock }
+    fails { ProviderError, std.Malformed, InvalidArguments, std.json.Bad } {
+    let body = "client_id=${form(grant.client)}&resource=${form(grant.resource)}&$fields"
+    let raw = token_post(mcp_endpoint(grant.endpoint,grant.issuer)?,body,"application/x-www-form-urlencoded")?
+    let result = std.json.Cursor.new(raw)
+    if std.text.ascii_lower_str(result.field("token_type")?.as_str()?) != "bearer" { fail InvalidArguments {} }
+    grant.access = result.field("access_token")?.as_str()?
+    grant.refresh = result.str_or("refresh_token",grant.refresh)?
+    let lifetime = result.u64_or("expires_in",3600)?
+    if !safe_header(grant.access) || lifetime == 0 || lifetime > 315360000 { fail InvalidArguments {} }
+    grant.expires = epoch()+lifetime
+}
+fn mcp_access(dir: str, key: str, url: str) -> str needs { Http, std.os.Libc, std.sys.Random, std.sys.Clock }
+    fails { ProviderError, std.os.Errno, std.Malformed, InvalidArguments, std.json.Bad } {
+    let lock = auth_lock(dir,key)?
+    defer drop_socket(move lock)
+    let fd = std.os.open("$dir/$key.json",std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC,0)?
+    defer drop_socket(move fd)
+    let grant = std.json.decode<McpGrant>(read_locked(fd,131072,true)?)?
+    if grant.resource != url || !safe_header(grant.access) { fail InvalidArguments {} }
+    if grant.expires <= epoch()+30 {
+        if grant.refresh.is_empty() { fail InvalidArguments {} }
+        let fields = "grant_type=refresh_token&refresh_token=${form(grant.refresh)}"
+        mcp_exchange_grant(mut grant,fields)?
+        store_mcp_grant(dir,key,grant)?
+    }
+    grant.access
+}
+fn metadata(url: str, kind: str) -> str needs { Http } fails { InvalidArguments, std.Malformed, ProviderError } {
+    let origin = mcp_origin(url)?
+    let suffix = url[origin.len()..url.len()].clone()
+    let path = "$origin/.well-known/$kind"
+    if !suffix.is_empty() && suffix != "/" {
+        try { return token_post("$path$suffix","","application/json")? } catch {
+            ProviderError { .. } => { if kind != "oauth-protected-resource" { fail InvalidArguments {} } }, _ => ?
+        }
+    }
+    token_post(path,"","application/json")?
+}
+fn mcp_login(url: str, args: Vec<str>) -> McpGrant
+    needs { Http, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Stdio }
+    fails { ProviderError, std.json.Bad, InvalidArguments, std.Malformed, std.os.Errno, std.sys.IoError, std.Overflow } {
+    let port: u16 = 0
+    let client = ""
+    let scopes: Vec<str> = []
+    let i: u64 = 3
+    while i < args.len() {
+        if i+1 >= args.len() || !safe_header(args[i+1]) { fail InvalidArguments {} }
+        if args[i] == "--client-id" && client.is_empty() { client = args[i+1].clone() }
+        else if args[i] == "--callback-port" { port = std.num.parse_u16(args[i+1])? }
+        else if args[i] == "--scope" { scopes.push(args[i+1].clone()) }
+        else { fail InvalidArguments {} }
+        i += 2
+    }
+    let raw = metadata(url,"oauth-protected-resource")?
+    let resource = std.json.Cursor.new(raw)
+    if resource.field("resource")?.as_str()? != url { fail InvalidArguments {} }
+    let issuers = resource.field("authorization_servers")?.decode<Vec<str>>()?
+    if issuers.is_empty() { fail InvalidArguments {} }
+    let issuer = mcp_url(issuers[0])?
+    if url.starts_with("https://") && !issuer.starts_with("https://") { fail InvalidArguments {} }
+    let data = metadata(issuer,"oauth-authorization-server")?
+    let info = std.json.Cursor.new(data)
+    if info.field("issuer")?.as_str()? != issuer { fail InvalidArguments {} }
+    if !info.field("code_challenge_methods_supported")?.decode<Vec<str>>()?.contains("S256") { fail InvalidArguments {} }
+    let authorize = mcp_endpoint(info.field("authorization_endpoint")?.as_str()?,issuer)?
+    let endpoint = mcp_endpoint(info.field("token_endpoint")?.as_str()?,issuer)?
+    let listener = std.os.tcp_listen(0x7f000001,port,4)?
+    defer drop_socket(move listener)
+    let redirect = "http://127.0.0.1:${std.os.port_of(listener)?}/callback"
+    let scope = std.text.join(scopes," ")
+    if client.is_empty() {
+        let registration = mcp_endpoint(info.field("registration_endpoint")?.as_str()?,issuer)?
+        let body = "{\"client_name\":\"Habibi Blood\",\"redirect_uris\":[\"$redirect\"],\"token_endpoint_auth_method\":\"none\",\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"scope\":${std.json.encode(scope)}}"
+        let result = token_post(registration,body,"application/json",true)?
+        let registered = std.json.Cursor.new(result)
+        if registered.opt_field("client_secret")?.is_some() { fail InvalidArguments {} }
+        client = registered.field("client_id")?.as_str()?
+    }
+    if !safe_header(client) { fail InvalidArguments {} }
+    let verifier = std.enc.base64_str(std.sys.Random.bytes(32)?.view_of(),.UrlNoPad)
+    let state = std.enc.base64_str(std.sys.Random.bytes(32)?.view_of(),.UrlNoPad)
+    let challenge = std.enc.base64_str(std.crypto.sha256(verifier),.UrlNoPad)
+    let extra = if scope.is_empty() { "" } else { "&scope=${form(scope)}" }
+    std.sys.Stdio.write_out("Open this URL to sign in:\n$authorize?response_type=code&client_id=${form(client)}&redirect_uri=${form(redirect)}&resource=${form(url)}&code_challenge=$challenge&code_challenge_method=S256&state=$state$extra\nWaiting for local callback (5 minutes). Esc cancels.\n")?
+    let code = wait_login(listener,"/callback",redirect,state)?.code
+    let grant = McpGrant { resource: url.clone(), issuer, endpoint, client }
+    mcp_exchange_grant(mut grant,"grant_type=authorization_code&code=${form(code)}&code_verifier=$verifier&redirect_uri=${form(redirect)}")?
+    grant
+}

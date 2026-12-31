@@ -1,0 +1,42 @@
+namespace habibi_blood
+fn cleanup_dir(dir: str) needs { std.os.Libc } {
+    std.os.unlink_quiet("$dir/control.sock")
+    if (try std.os.rmdir(dir)).is_err() { return }
+}
+fn control_open(dir: str, rpc: bool) -> Option<std.os.Fd> needs { std.os.Libc } fails { std.os.Errno } {
+    if !rpc { return .None }
+    std.os.mkdir(dir,448)?
+    errdefer { cleanup_dir(dir) }
+    .Some(std.os.unix_listen_with_mode("$dir/control.sock",8,384)?)
+}
+fn control_close(move sock: Option<std.os.Fd>, dir: str) needs { std.os.Libc } {
+    match move sock { .Some(fd) => { drop_socket(move fd); cleanup_dir(dir) }, .None => () }
+}
+fn control_read(fd: std.os.Fd) -> str needs { std.os.Libc } fails { std.os.Errno, std.Malformed } {
+    let data = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.zeroed(8192)
+    let steps: u64 = 0
+    while steps < 256 && data.len() < 1048576 {
+        steps += 1
+        if std.os.term_poll(fd.borrow().raw_fd(),1,250) <= 0 { break }
+        let n = std.os.read(fd,mut buf.slice_mut(0,8192))?
+        if n == 0 { break }
+        let i: u64 = 0
+        while i < n {
+            if buf.view_of()[i] == 10 { return data.to_str()? }
+            data.push_byte(buf.view_of()[i])
+            i += 1
+        }
+    }
+    ""
+}
+fn service_one(listener: std.os.Fd, session: str, socket: str, mut command: str) -> bool needs { std.os.Libc } fails { std.os.Errno, std.Malformed } {
+    let client = std.os.unix_accept(listener)?
+    errdefer { drop_socket(move client) }
+    let raw = control_read(client)?
+    let response = ""
+    let done = route(raw,session,socket,mut command,mut response)
+    if !raw.is_empty() { std.os.write_all(client,response)? }
+    drop_socket(move client)
+    done
+}

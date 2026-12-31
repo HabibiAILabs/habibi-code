@@ -1,0 +1,51 @@
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <stdint.h>
+
+uint64_t hb_terminal_rss(void) {
+    FILE *file = fopen("/proc/self/statm", "r");
+    if (!file) return 0;
+    unsigned long long total, resident;
+    int count = fscanf(file, "%llu %llu", &total, &resident);
+    fclose(file);
+    long size = sysconf(_SC_PAGESIZE);
+    return count == 2 && size > 0 ? resident * size : 0;
+}
+
+// Called once before any tool or browser process is created. The resume token
+// must never be inherited by children, even outside the terminal frontend.
+int hb_terminal_take_token(char *dst, size_t cap) {
+    const char *s = getenv("OSC7577_TOKEN");
+    size_t n = s ? strlen(s) : 0;
+    if (n > cap) n = 0;
+    if (n) memcpy(dst, s, n);
+    if (unsetenv("OSC7577_TOKEN")) return -1;
+    return (int)n;
+}
+
+int hb_terminal_journal(int fd, char *dst, size_t cap) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(path, dst, cap);
+    return n > 0 && (size_t)n < cap ? (int)n : 0;
+}
+
+static volatile sig_atomic_t resumed;
+static void on_cont(int sig) { (void)sig; resumed = 1; }
+
+void hb_terminal_watch(void) {
+    struct sigaction action = {0};
+    action.sa_handler = on_cont;
+    action.sa_flags = SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGCONT, &action, NULL);
+}
+
+int hb_terminal_continued(void) {
+    if (!resumed) return 0;
+    resumed = 0;
+    return 1;
+}

@@ -1,0 +1,71 @@
+namespace habibi_blood
+struct Paint { pics: Vec<Picture>, rich: bool, code: bool, tail: str, html: bool, source: str, count: u64, retained: bool = false }
+fn painter(rich: bool) -> Paint { Paint { pics: [], rich: rich, code: false, tail: "", html: false, source: "", count: 0 } }
+fn accent(line: str, marker: str, style: str) -> str {
+    let parts = line.split(marker)
+    if parts.len() < 3 { return line.clone() }
+    let result = ""
+    let i: u64 = 0
+    for part in parts {
+        if i > 0 {
+            if i % 2 == 0 { result.push("\x1b[0m") }
+            else if i+1 == parts.len() { result.push(marker) }
+            else { result.push(style) }
+        }
+        result.push(part)
+        i += 1
+    }
+    result
+}
+fn paint_line(mut p: Paint, s: str) -> str {
+    let line = visible(s)
+    if line == "## You" || line.starts_with("## You ·") { return "\x1b[1;36m${line[3..line.len()]}\x1b[0m" }
+    if line == "## Habibi" { return "\x1b[1;32mHabibi\x1b[0m" }
+    if line == "## Error" { return "\x1b[31m  ✗ Error\x1b[0m" }
+    if line == "## Result" { return "\x1b[90m  ✓ Result\x1b[0m" }
+    if line.starts_with("```") {
+        p.code = !p.code
+        if p.code { return "\x1b[38;5;110m  ╭─ ${line[3..line.len()]}\x1b[0m" }
+        return "\x1b[38;5;110m  ╰──\x1b[0m"
+    }
+    if p.code {
+        let color = if line.starts_with("+") { "114" } else if line.starts_with("-") { "210" } else if line.starts_with("@@") { "141" } else if line.trim().starts_with("//") || line.trim().starts_with("#") { "108" } else { "153" }
+        return "\x1b[38;5;110m  │ \x1b[38;5;${color}m$line\x1b[0m"
+    }
+    let decorated = accent(accent(line,"**","\x1b[1m"),"`","\x1b[38;5;222m")
+    for tag in ["# ","## ","### ","#### "] {
+        if line.starts_with(tag) { return "\x1b[1;38;5;80m${decorated[tag.len()..decorated.len()]}\x1b[0m" }
+    }
+    if line.starts_with("- ") || line.starts_with("* ") { return "\x1b[38;5;80m  •\x1b[0m ${decorated[2..decorated.len()]}" }
+    if line.starts_with("> ") { return "\x1b[2m  ▌ ${decorated[2..decorated.len()]}\x1b[0m" }
+    if line.starts_with("|") { return decorated.replace("|","\x1b[38;5;110m│\x1b[0m") }
+    decorated
+}
+fn stream_text(mut p: Paint, delta: str) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if !p.rich { std.sys.Stdio.write_out(visible(delta))?; return }
+    for c in delta.chars() {
+        if c == 10 || p.tail.len() > 16384 {
+            let line = p.tail.clone()
+            p.tail = ""
+            preview_line(mut p,line)?
+            let painted = paint_line(mut p,line)
+            if !p.retained { std.sys.Stdio.write_out("$painted\r\n")? }
+        }
+        if c != 10 { std.text.push_char(mut p.tail,c) }
+    }
+}
+fn flush_text(mut p: Paint) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if !p.tail.is_empty() {
+        let line = p.tail.clone()
+        p.tail = ""
+        preview_line(mut p,line)?
+        if !p.retained { std.sys.Stdio.write_out(paint_line(mut p,line))? }
+    }
+}
+test "rich blocks keep model escape sequences inert" {
+    let p = painter(true)
+    assert paint_line(mut p,"```diff").contains("diff") && p.code
+    assert paint_line(mut p,"+ok\x1b]52;").contains("114m+ok]52;")
+    assert paint_line(mut p,"```").contains("╰") && !p.code
+    assert paint_line(mut p,"## Hello").contains("mHello")
+}

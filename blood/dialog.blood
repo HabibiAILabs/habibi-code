@@ -1,0 +1,149 @@
+namespace habibi_blood
+
+struct SettingsForm {
+    provider: str = ""
+    fields: Vec<str> = []
+    choices: Vec<ModelChoice> = []
+    pending_keys: Vec<str> = []
+    prefs: Preferences = Preferences {}
+    sticky: bool = true
+    model_only: bool = false
+    allow_code: bool = true
+    allow_mcp: bool = true
+    active_yolo: bool = false
+    persist_yolo: bool = false
+}
+fn configure_editor(mut e: Editor, s: Session, opt: Options) {
+    let provider = s.target.backend.provider.clone()
+    e.skills = s.skills.catalog.clone()
+    e.endpoint = s.target.backend.url.clone()
+    e.ui.prefs = s.prefs
+    e.ui.label = "${provider_label(provider)} / ${s.target.model}"
+    e.ui.used = context_size(s.history)+skill_context(s.skills).len()+s.context.len()
+    e.ui.budget = s.limits.bytes
+    let choices = if provider == "claude" { plain_models(bundled(provider)) } else if e.form.provider == provider { e.form.choices.clone() } else { [] }
+    e.form = SettingsForm {
+        provider, choices, prefs: s.prefs, sticky: s.skills.sticky, active_yolo: s.prefs.yolo,
+        allow_code: opt.code, allow_mcp: opt.mcp,
+        fields: [s.target.model.clone(),"${s.limits.turns}","${s.limits.bytes}","${s.limits.percent}",std.json.encode(s.skills.dirs)],
+    }
+}
+fn open_settings(mut e: Editor, model_only: bool) {
+    e.panel = Panel { kind: "settings" }
+    e.panel.edit = if e.changes is .Some(form) { form.clone() } else { e.form.clone() }
+    e.panel.edit.model_only = model_only
+}
+fn validate_form(form: SettingsForm) -> str {
+    let f = form.fields
+    if f[0].trim().is_empty() || f[0].len() > 256 || visible(f[0]) != f[0] || f[0].contains("\n") || f[0].contains("\t") { return "Model must be 1–256 bytes without control characters" }
+    let turns: Option<u64> = try std.num.parse_u64(f[1])
+    if turns.is_none() { return "Max turns must be a non-negative integer" }
+    let limit = std.num.parse_u64(f[2]) ?? 0u64
+    if limit == 0 || limit > 1000000000 { return "Context budget must be 1–1000000000 bytes" }
+    if (std.num.parse_u64(f[3]) ?? 101u64) > 100 { return "Auto-compaction must be 0–100" }
+    let dirs = try { std.json.decode<Vec<str>>(f[4])? } catch { std.json.Bad { .. } => { return "Skill directories must be a JSON array of paths" } }
+    if dirs.len() > 64 { return "Too many skill directories" }
+    for dir in dirs { if dir.trim().is_empty() || dir.contains("\x00") { return "Invalid skill directory" } }
+    ""
+}
+fn toggle_option(mut f: SettingsForm, i: u64) -> str {
+    match i {
+        3 => { f.prefs.yolo = !f.prefs.yolo; f.persist_yolo = f.prefs.yolo != f.active_yolo },
+        4 => { f.prefs.status_activity = !f.prefs.status_activity },
+        5 => { f.prefs.status_model = !f.prefs.status_model },
+        6 => { f.prefs.status_ram = !f.prefs.status_ram },
+        7 => { f.prefs.status_context = !f.prefs.status_context },
+        8 => { f.prefs.status_hints = !f.prefs.status_hints },
+        10 => { f.sticky = !f.sticky },
+        12 => { if !f.allow_mcp { return "Disabled for this process" }; f.prefs.mcp_enabled = !f.prefs.mcp_enabled },
+        13 => { if !f.allow_code { return "Disabled for this process" }; f.prefs.codemode_enabled = !f.prefs.codemode_enabled },
+        _ => (),
+    }
+    ""
+}
+fn cycle_choice(mut f: SettingsForm, code: str) {
+    let n = f.choices.len()
+    if n == 0 {
+        if f.pending_keys.len() < 64 { f.pending_keys.push(code.clone()) }
+        return
+    }
+    let index: u64 = if code == "ctrl-n" { n-1 } else { 0 }
+    for j in 0..n { if f.choices[j].slug == f.fields[0] { index = j; break } }
+    let next = if code == "ctrl-d" { 0u64 } else if code == "ctrl-n" { (index+1)%n } else { (index+n-1)%n }
+    f.fields[0] = f.choices[next].slug.clone()
+}
+fn settings_key(mut p: Panel, mut f: SettingsForm, key: Stroke) -> bool {
+    let code = key.code.clone()
+    let count: u64 = if f.model_only { 1 } else { 14 }
+    let i = p.selected
+    p.error = ""
+    if code == "enter" {
+        p.error = validate_form(f)
+        if !p.error.is_empty() { return false }
+        if f.prefs.yolo && !f.active_yolo && !p.confirm { p.confirm = true; return false }
+        return true
+    }
+    p.confirm = false
+    if code == "down" || code == "tab" { p.selected = (i+1)%count }
+    else if code == "up" || code == "backtab" { p.selected = (i+count-1)%count }
+    else if i == 0 && (code == "ctrl-n" || code == "ctrl-p") {
+        cycle_choice(mut f,code)
+    } else if i == 0 && code == "ctrl-d" {
+        f.pending_keys.clear()
+        if f.provider == "codex" { cycle_choice(mut f,code) } else { f.fields[0] = bundled(f.provider)[0].clone() }
+    }
+    else if i < 3 || i == 9 || i == 11 {
+        if i == 0 { f.pending_keys.clear() }
+        let at = if i == 9 { 3 } else if i == 11 { 4 } else { i }
+        let field = f.fields[at].clone()
+        if code == "clear" { f.fields[at] = "" }
+        if code == "backspace" && !field.is_empty() { f.fields[at] = field[0..std.text.prev_grapheme(field,field.len())].clone() }
+        if (code == "text" || code == "paste") && field.len()+key.text.len() <= 256 { f.fields[at].push(key.text.replace("\n"," ")) }
+    } else if code == "left" || code == "right" || (code == "text" && key.text == " ") { p.error = toggle_option(mut f,i) }
+    false
+}
+fn apply_dialog(mut session: Session, journal: Journal, f: SettingsForm) -> str
+    needs { SettingsStore, SkillFiles, Mcp, SessionStore } fails { ProviderError } {
+    let error = validate_form(f)
+    if !error.is_empty() { return error }
+    let limits = Limits { turns: std.num.parse_u64(f.fields[1]) ?? 0, bytes: std.num.parse_u64(f.fields[2]) ?? 0, percent: std.num.parse_u64(f.fields[3]) ?? 0 }
+    let skills = session.skills.clone()
+    skills.sticky = f.sticky
+    skills.dirs = std.json.decode<Vec<str>>(f.fields[4]) ?? []
+    SkillFiles.scan(mut skills)
+    if journal.path.ends_with(".jsonl") {
+        SessionStore.append(journal,.Settings { model: f.fields[0].clone(), limits, skills: skills.clone(), prefs: f.prefs })?
+    }
+    session.skills = skills
+    session.limits = limits
+    session.target.model = f.fields[0].clone()
+    session.prefs = f.prefs
+    if !session.prefs.mcp_enabled { Mcp.reset() }
+    if journal.path.is_empty() { return "Session settings saved." }
+    // A one-shot --yolo must not silently become a permanent default.
+    let saved = f.prefs
+    if !f.persist_yolo { saved.yolo = SettingsStore.approved_default() }
+    try { SettingsStore.remember(session.target,if f.model_only { "/model " } else { "/settings" },saved)? }
+    catch { ProviderError { message } => { return "Session settings saved, but defaults were not saved: $message" } }
+    "Session settings and user defaults saved."
+}
+fn form_rows(f: SettingsForm) -> Vec<str> {
+    let rows: Vec<str> = ["Model ID: ${f.fields[0]}"]
+    if f.provider == "codex" {
+        for item in f.choices { if item.slug == f.fields[0] { rows[0] = "Model ID: ${model_label(item)}"; break } }
+    }
+    if f.model_only { return rows }
+    let mode = if f.prefs.yolo { "YOLO · auto-approve ALL tools" } else { "Ask every time" }
+    rows.push("Max turns / prompt (0=unlimited): ${f.fields[1]}")
+    rows.push("Context budget (bytes): ${f.fields[2]}")
+    rows.push("Tool permissions: $mode")
+    for item in [("Activity",f.prefs.status_activity),("Model",f.prefs.status_model),("RAM",f.prefs.status_ram),("Context",f.prefs.status_context),("Keyboard hints",f.prefs.status_hints)] {
+        rows.push("Status · ${item.0}: ${if item.1 { "on" } else { "off" }}")
+    }
+    rows.push("Auto-compaction % (0=off): ${f.fields[3]}")
+    rows.push("Sticky skills: ${if f.sticky { "on" } else { "off" }}")
+    rows.push("Skill directories: ${f.fields[4]}")
+    rows.push("MCP: ${if f.prefs.mcp_enabled { "on" } else { "off" }}")
+    rows.push("Code mode: ${if f.prefs.codemode_enabled { "on" } else { "off" }}")
+    rows
+}

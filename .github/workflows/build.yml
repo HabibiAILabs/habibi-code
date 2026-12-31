@@ -14,8 +14,14 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
+            blood_target: x86_64-unknown-linux-gnu
+            blood_host: linux-x86_64
+            blood_sha256: d04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
+            blood_target: aarch64-unknown-linux-gnu
+            blood_host: linux-arm64
+            blood_sha256: 6b64e1616218c160e4d42788cf559bff881f454b457e60e7df96f60ffa298870
           - os: macos-15-intel
             target: x86_64-apple-darwin
           - os: macos-15
@@ -36,7 +42,7 @@ jobs:
           rustup target add "$TARGET"
           if [[ "$RUNNER_OS" == Linux ]]; then
             sudo apt-get update
-            sudo apt-get install -y musl-tools
+            sudo apt-get install -y musl-tools libcurl4-openssl-dev libssl-dev imagemagick tmux
           fi
       - name: Cache Rust dependencies and build outputs
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -75,6 +81,52 @@ jobs:
         with:
           name: habibi-${{ matrix.target }}
           path: dist/*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+      - name: Install checksum-pinned Blood toolchain
+        if: runner.os == 'Linux'
+        env:
+          HOST: ${{ matrix.blood_host }}
+          SHA256: ${{ matrix.blood_sha256 }}
+        run: |
+          toolchain="$RUNNER_TEMP/blood-toolchain"
+          mkdir "$toolchain"
+          archive="blood-0.0.21-$HOST.tar.gz"
+          curl -fLsS --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.21/$archive" -o "$RUNNER_TEMP/$archive"
+          echo "$SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$toolchain"
+          "$toolchain/blood" --version
+          echo "$toolchain" >> "$GITHUB_PATH"
+      - name: Build, test and package Habibi Blood
+        if: runner.os == 'Linux'
+        working-directory: blood
+        env:
+          BLOOD_CPU: generic
+          BLOOD_TARGET: ${{ matrix.blood_target }}
+          HABIBI_RUST_BIN: ${{ github.workspace }}/target/${{ matrix.target }}/release/habibi
+        run: |
+          python3 quickjs.py
+          blood check --all-errors
+          blood test
+          blood lint
+          blood build --release -o habibi-blood
+          version=$("$HABIBI_RUST_BIN" --version)
+          version=${version#habibi }
+          test "$(./habibi-blood --version)" = "habibi-blood $version"
+          # The hosted Linux ARM64 image lacks Chromium. Keep the full browser test on x86-64.
+          options=()
+          if [[ "$RUNNER_ARCH" == ARM64 && ! -x /usr/bin/chromium && ! -x /usr/bin/google-chrome ]]; then
+            options+=(--no-browser)
+          fi
+          python3 check.py "${options[@]}"
+          tar -czf "../dist/habibi-blood-v$version-$BLOOD_TARGET.tar.gz" \
+            habibi-blood README.md QuickJS-LICENSE -C .. docs/pi-secure-LICENSE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Linux'
+        with:
+          name: habibi-blood-${{ matrix.blood_target }}
+          path: dist/habibi-blood-*.tar.gz
           if-no-files-found: error
           overwrite: true
           retention-days: 30

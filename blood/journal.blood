@@ -1,0 +1,236 @@
+namespace habibi_blood
+
+pub linear struct Journal { path: str, lock: Option<std.os.Fd> }
+pub enum JournalChange {
+    Summary { text: str },
+    Settings { model: str, limits: Limits, skills: Skills, prefs: Preferences },
+    Messages { rows: Vec<ChatMessage>, skills: Skills },
+    Audit { rows: Vec<ChatMessage> },
+}
+pub service SessionStore {
+    fn open(path: str, resume: bool, mut session: Session, mut id: str) -> Journal fails { ProviderError };
+    fn append(journal: Journal, change: JournalChange) fails { ProviderError };
+    fn close(move journal: Journal);
+}
+layer JsonlSessions: SessionStore needs { std.os.Libc, std.sys.FsSys, WorkingDir } {
+    fn open(path: str, resume: bool, mut session: Session, mut id: str) -> Journal fails { ProviderError } {
+        try { open_journal(path,resume,mut session,mut id)? } catch {
+            _ => { fail ProviderError { message: "Cannot open session. Check path, lock, workspace and journal format." } }
+        }
+    }
+    fn append(journal: Journal, change: JournalChange) fails { ProviderError } {
+        if journal.lock is .Some(fd) {
+            let row = match change {
+                .Summary { text } => "{\"record\":\"compaction\",\"summary\":{\"type\":\"user\",\"text\":${std.json.encode(text)}}}",
+                .Settings { model, limits, skills, prefs } => "{\"record\":\"settings\",${settings_fields(model,limits,skills,prefs)}}",
+                .Messages { rows, skills } => records(rows,skills,journal.path.ends_with(".bloodlog")),
+                .Audit { rows } => records(rows,Skills { loaded: Map.new() },false,"tool_audit"),
+            }
+            try {
+                let offset = fd.lseek(0,std.os.SEEK_END)?
+                if offset+row.len()+1 > 134217728 { fail ProviderError { message: "Session exceeds 128 MiB" } }
+                std.os.write_all(fd,"$row\n")?
+            } catch { std.os.Errno { .. } => { fail ProviderError { message: "Cannot append to session" } }, _ => ? }
+        }
+    }
+    fn close(move journal: Journal) {
+        match move journal { Journal { lock, .. } => release_lock(move lock) }
+    }
+}
+priv fn open_journal(path: str, resume: bool, mut session: Session, mut id: str) -> Journal
+    needs { std.os.Libc, std.sys.FsSys, WorkingDir }
+    fails { std.os.Errno, std.sys.IoError, InvalidArguments, std.json.Bad, std.Malformed } {
+    if path.is_empty() { return Journal { path: "", lock: .None } }
+    let flags = if resume { std.os.O_RDWR } else { std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL }
+    let fd = std.os.open(path,flags | std.os.o_nofollow() | std.os.O_CLOEXEC | std.os.O_NONBLOCK,384)?
+    errdefer { drop_socket(move fd) }
+    std.os.flock(fd,.ExclusiveNonBlocking)?
+    let legacy = path.ends_with(".bloodlog")
+    if resume {
+        let data = locked_bytes(fd,134217728,false)?
+        if legacy {
+            for line in data.to_str()?.lines() {
+                if !line.is_empty() { session.history.push(legacy_message(line)?) }
+            }
+        } else {
+            // The final write may have stopped in the middle of a UTF-8 codepoint.
+            let end = data.len()
+            while end > 0 && data.view_of()[end-1] != 10 { end -= 1 }
+            let text = std.text.from_utf8_slice(data.view_of()[0..end])?
+            let saved = replay(mut session,text,mut id)?
+            let prior = workspace()?
+            if saved != prior { change_workspace(saved)? }
+            if end < data.len() {
+                try { std.os.ftruncate(mut fd,end)? } catch {
+                    std.os.Errno { code } => { change_workspace(prior)?; fail std.os.Errno { code } }
+                }
+            }
+        }
+    } else if !legacy { std.os.write_all(fd,header(id,session)?)? }
+    Journal { path: path.clone(), lock: .Some(move fd) }
+}
+fn workspace() -> str needs { std.sys.FsSys } fails { std.sys.IoError } { std.sys.cwd()? }
+fn journal_path(session: str) -> str needs { std.sys.Env, std.os.Libc } fails { InvalidArguments, std.os.Errno } {
+    let root = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if root.is_empty() {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if !home.starts_with("/") { fail InvalidArguments {} }
+        root = "$home/.local/share"
+    }
+    if !root.starts_with("/") { fail InvalidArguments {} }
+    let dir = "$root/habibi-blood/sessions"
+    private_folder(dir)?
+    "$dir/$session.jsonl"
+}
+fn settings_fields(model: str, limits: Limits, skills: Skills, prefs: Preferences) -> str {
+    let preferences = std.json.encode(prefs)
+    "\"model\":${std.json.encode(model)},\"max_turns\":${limits.turns},\"max_context_bytes\":${limits.bytes},\"auto_compact_percent\":${limits.percent},\"preferences\":$preferences,\"sticky_skills\":${skills.sticky},\"skill_dirs\":${std.json.encode(skills.dirs)}"
+}
+fn header(id: str, session: Session) -> str needs { std.sys.FsSys } fails { std.sys.IoError } {
+    let cwd = std.json.encode(workspace()?)
+    let backend = session.target.backend
+    let fields = settings_fields(session.target.model,session.limits,session.skills,session.prefs)
+    let config = "{$fields,\"discover_skills\":${session.skills.enabled},\"provider\":${std.json.encode(backend.provider)},\"ollama_url\":${std.json.encode(backend.url)},\"workspace\":$cwd,\"system_prompt\":${std.json.encode(backend.system)}}"
+    let context = if session.context.is_empty() { "" } else { ",\"blood_context\":${std.json.encode(session.context)}" }
+    "{\"record\":\"header\",\"version\":1,\"id\":\"$id\",\"config\":$config$context}\n{\"record\":\"tool_history\",\"messages\":[]}\n"
+}
+fn legacy_message(line: str) -> ChatMessage fails { std.json.Bad, InvalidArguments } {
+    let msg = std.json.decode<Message>(line)?
+    let obj = std.json.Cursor.new(line)
+    if msg.role == "user" {
+        let images: Vec<str> = if obj.opt_field("images")? is .Some(items) { items.decode<Vec<str>>()? } else { [] }
+        return .User { text: msg.content, images }
+    }
+    if msg.role == "assistant" {
+        let native: Vec<std.json.Value> = if obj.opt_field("native")? is .Some(items) { items.decode<Vec<std.json.Value>>()? } else { [obj.decode<std.json.Value>()?] }
+        return .Assistant { reply: Round { text: msg.content, calls: [], native } }
+    }
+    if msg.role != "tool" { fail InvalidArguments {} }
+    let images: Vec<Attachment> = if obj.opt_field("attachments")? is .Some(items) { items.decode<Vec<Attachment>>()? } else { [] }
+    .Tool { id: obj.str_or("call_id","")?, name: obj.field("tool_name")?.as_str()?, output: msg.content, failed: obj.bool_or("is_error",false)?, images }
+}
+fn records(rows: Vec<ChatMessage>, skills: Skills, legacy: bool, kind: str = "message") -> str {
+    let result: Vec<str> = []
+    for name in skills.changed {
+        if legacy { break }
+        if skills.loaded.get_view(name) is .Some(content) {
+            result.push("{\"record\":\"loaded_skill\",\"name\":${std.json.encode(name)},\"content\":${std.json.encode(content)}}")
+        }
+    }
+    for row in rows {
+        let extra = ""
+        let body = match row {
+            .User { text, images } => {
+                let value = std.json.encode(text)
+                let saved = "{\"role\":\"user\",\"content\":$value,\"images\":${std.json.encode(images)}}"
+                if legacy { result.push(saved); continue }
+                if !images.is_empty() { extra = ",\"blood\":$saved" }
+                "{\"type\":\"user\",\"text\":$value}"
+            },
+            .Assistant { reply } => {
+                if legacy {
+                    for item in reply.native { result.push(std.json.encode(item)) }
+                    continue
+                }
+                "{\"type\":\"assistant\",\"text\":${std.json.encode(reply.text)},\"tool_calls\":${std.json.encode(reply.calls)},\"native\":${std.json.encode(reply.native)}}"
+            },
+            .Tool { id, name, output, failed, images } => {
+                let key = std.json.encode(id)
+                let value = std.json.encode(output)
+                if legacy {
+                    result.push("{\"role\":\"tool\",\"tool_name\":${std.json.encode(name)},\"content\":$value,\"call_id\":$key,\"attachments\":${std.json.encode(images)},\"is_error\":$failed}")
+                    continue
+                }
+                let pics = if images.is_empty() { "" } else { ",\"images\":${std.json.encode(images)}" }
+                "{\"type\":\"tool_result\",\"call_id\":$key,\"output\":$value,\"is_error\":$failed$pics}"
+            },
+        }
+        result.push("{\"record\":\"$kind\",\"message\":$body$extra}")
+    }
+    std.text.join(result,"\n")
+}
+fn read_settings(mut session: Session, config: std.json.Cursor) fails { InvalidArguments, std.json.Bad } {
+    session.target.model = config.field("model")?.as_str()?
+    if session.target.model.trim().is_empty() { fail InvalidArguments {} }
+    read_limits(mut session.limits,config)?
+    if config.opt_field("preferences")? is .Some(prefs) { session.prefs = preferences(prefs)? }
+    session.skills.sticky = config.bool_or("sticky_skills",session.skills.sticky)?
+    if config.opt_field("skill_dirs")? is .Some(dirs) { session.skills.dirs = dirs.decode<Vec<str>>()? }
+}
+fn saved_message(msg: std.json.Cursor, mut pending: Map<str,str>) -> ChatMessage fails { InvalidArguments, std.json.Bad } {
+    let role = msg.field("type")?.as_str()?
+    if role == "user" { return user_message(msg.field("text")?.as_str()?) }
+    if role == "assistant" {
+        let calls = msg.field("tool_calls")?.decode<Vec<SavedCall>>()?
+        for call in calls {
+            if pending.contains(call.id) { fail InvalidArguments {} }
+            pending.insert(call.id.clone(),call.name.clone())
+        }
+        let native = msg.field("native")?.decode<Vec<std.json.Value>>()?
+        return .Assistant { reply: Round { text: msg.field("text")?.as_str()?, calls, native } }
+    }
+    if role != "tool_result" { fail InvalidArguments {} }
+    let key = msg.field("call_id")?.as_str()?
+    let .Some(name) = pending.shift_remove(key) else { fail InvalidArguments {} }
+    let images: Vec<Attachment> = if msg.opt_field("images")? is .Some(items) { items.decode<Vec<Attachment>>()? } else { [] }
+    .Tool { id: key, name, output: msg.field("output")?.as_str()?, failed: msg.field("is_error")?.as_bool()?, images }
+}
+fn replay(mut session: Session, text: str, mut id: str) -> str fails { InvalidArguments, std.json.Bad, std.Malformed } {
+    let cwd = ""
+    let pending: Map<str,str> = Map.new()
+    let children: Map<str,str> = Map.new()
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let entry = std.json.Cursor.new(line)
+        let kind = entry.field("record")?.as_str()?
+        if cwd.is_empty() {
+            if kind != "header" || entry.field("version")?.as_u64()? != 1 { fail InvalidArguments {} }
+            let config = entry.field("config")?
+            let provider = config.field("provider")?.as_str()?
+            if provider != "ollama" && provider != "codex" && provider != "claude" { fail InvalidArguments {} }
+            session.target.backend = Backend { provider, url: ollama_url(config.str_or("ollama_url",Backend {}.url)?)?, system: config.field("system_prompt")?.as_str()? }
+            cwd = config.field("workspace")?.as_str()?
+            if !cwd.starts_with("/") { fail InvalidArguments {} }
+            session.skills.enabled = config.bool_or("discover_skills",true)?
+            session.context = entry.str_or("blood_context","")?
+            id = std.Uuid.parse(entry.field("id")?.as_str()?)?.text()
+            read_settings(mut session,config)?
+        } else if kind == "settings" {
+            read_settings(mut session,entry)?
+        } else if kind == "loaded_skill" {
+            let name = entry.field("name")?.as_str()?
+            session.skills.loaded.insert(name,entry.field("content")?.as_str()?)
+        } else if kind == "compaction" {
+            let summary = entry.field("summary")?
+            if summary.field("type")?.as_str()? != "user" { fail InvalidArguments {} }
+            archive_calls(mut session)
+            session.history.clear()
+            pending = Map.new()
+            session.history.push(user_message(summary.field("text")?.as_str()?))
+        } else if kind == "tool_history" {
+            session.audit.clear()
+            children = Map.new()
+            for row in entry.field("messages")?.decode<Vec<std.json.Value>>()? {
+                let raw = std.json.encode(row)
+                session.audit.push(saved_message(std.json.Cursor.new(raw),mut children)?)
+            }
+        } else if kind == "tool_audit" {
+            session.audit.push(saved_message(entry.field("message")?,mut children)?)
+        } else if kind == "message" {
+            let row = saved_message(entry.field("message")?,mut pending)?
+            if row is .User { text: content, .. } && entry.opt_field("blood")? is .Some(extra) {
+                let saved = extra.decode<Message>()?
+                if saved.role != "user" || saved.content != content { fail InvalidArguments {} }
+                let images = extra.field("images")?.decode<Vec<str>>()?
+                session.history.push(.User { text: saved.content, images })
+            } else { session.history.push(row) }
+        } else { fail InvalidArguments {} }
+    }
+    if cwd.is_empty() { fail InvalidArguments {} }
+    for key in pending.keys_view() {
+        if pending.get_view(key) is .Some(name) {
+            session.history.push(.Tool { id: key.clone(), name: name.to_owned(), output: "Interrupted before result was recorded. Check side effects before retrying.", failed: true, images: [] })
+        }
+    }
+    cwd
+}

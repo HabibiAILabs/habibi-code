@@ -1,0 +1,86 @@
+namespace habibi_blood
+
+extern service Signatures {
+    fn verify(modulus: [u8], exponent: [u8], message: [u8], signature: [u8]) -> i32 = "hb_verify_rs256";
+}
+struct Identity { subject: str, email: str }
+service OpenAIIdentity {
+    fn validate(token: str, client: str, nonce: str) -> Identity fails { ProviderError };
+}
+
+// Only keys published by the fixed issuer are candidates. No token-provided
+// discovery URLs, algorithms or embedded keys can select a different verifier.
+layer OpenAIKeys: OpenAIIdentity needs { Http, Signatures, std.sys.Clock } {
+    fn validate(token: str, client: str, nonce: str) -> Identity fails { ProviderError } {
+        try {
+            let keys = plan_http("https://auth.openai.com/.well-known/jwks.json","")?
+            if keys.status != 200 { fail ProviderError { message: "Cannot retrieve OpenAI signing keys (HTTP ${keys.status})." } }
+            verify_identity(token,client,nonce,keys,epoch())?
+        } catch {
+            ProviderError { message } => { fail ProviderError { message } },
+            _ => { fail ProviderError { message: "ChatGPT ID token verification failed. Check the system clock and sign in again." } }
+        }
+    }
+}
+fn unique_object(data: [u8]) fails { std.json.Bad, InvalidArguments } {
+    let value = std.json.Cursor.new(data).decode<std.json.Value>()?
+    let .Object { keys, .. } = value else { fail InvalidArguments {} }
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() { if !seen.insert(keys[i].clone()) { fail InvalidArguments {} } }
+}
+fn check_identity_claims(data: [u8], client: str, nonce: str, now: u64) -> Identity fails { std.json.Bad, InvalidArguments } {
+    unique_object(data)?
+    let claims = std.json.Cursor.new(data)
+    let subject = claims.field("sub")?.as_str()?
+    if claims.field("iss")?.as_str()? != "https://auth.openai.com" || subject.trim().is_empty() { fail InvalidArguments {} }
+    if !nonce.is_empty() && claims.field("nonce")?.as_str()? != nonce { fail InvalidArguments {} }
+    let exp = claims.field("exp")?.as_u64()?
+    let issued = claims.field("iat")?.as_u64()?
+    if exp <= now || exp <= issued || issued > now+30 || claims.u64_or("nbf",0)? > now+30 { fail InvalidArguments {} }
+    let aud = claims.field("aud")?
+    let audiences: Vec<str> = try { [aud.as_str()?] } catch { std.json.Bad { .. } => aud.decode<Vec<str>>()? }
+    if !audiences.contains(client) { fail InvalidArguments {} }
+    if audiences.len() > 1 || claims.get_field("azp")?.is_some() {
+        if claims.field("azp")?.as_str()? != client { fail InvalidArguments {} }
+    }
+    Identity { subject, email: claims.opt_str("email")? ?? "" }
+}
+fn verify_identity(token: str, client: str, nonce: str, keys: PlanReply, now: u64) -> Identity needs { Signatures }
+    fails { std.json.Bad, std.Malformed, InvalidArguments } {
+    let parts = token.split(".")
+    if parts.len() != 3 || token.len() > 32768 { fail InvalidArguments {} }
+    let data = std.enc.base64_decode_vec(parts[0],.UrlNoPad)?
+    unique_object(data.view_of())?
+    let header = std.json.Cursor.new(data.view_of())
+    let kid = header.field("kid")?.as_str()?
+    if kid.trim().is_empty() || header.field("alg")?.as_str()? != "RS256" || header.get_field("crit")?.is_some() || header.get_field("b64")?.is_some() { fail InvalidArguments {} }
+    let sig = std.enc.base64_decode_vec(parts[2],.UrlNoPad)?
+    let set = std.json.Cursor.new(keys.body).field("keys")?.decode<Vec<std.json.Value>>()?
+    let verified = false
+    for key in set {
+        let raw = std.json.encode(key)
+        let jwk = std.json.Cursor.new(raw)
+        if jwk.str_or("kid","")? != kid { continue }
+        unique_object(raw)?
+        if verified || jwk.field("kty")?.as_str()? != "RSA" || jwk.str_or("alg","RS256")? != "RS256" || jwk.str_or("use","sig")? != "sig" { fail InvalidArguments {} }
+        if jwk.opt_field("key_ops")? is .Some(ops) && !ops.decode<Vec<str>>()?.contains("verify") { fail InvalidArguments {} }
+        let n = std.enc.base64_decode_vec(jwk.field("n")?.as_str()?,.UrlNoPad)?
+        let e = std.enc.base64_decode_vec(jwk.field("e")?.as_str()?,.UrlNoPad)?
+        if Signatures.verify(n.view_of(),e.view_of(),"${parts[0]}.${parts[1]}",sig.view_of()) != 1 { fail InvalidArguments {} }
+        verified = true
+    }
+    if !verified { fail InvalidArguments {} }
+    let payload = std.enc.base64_decode_vec(parts[1],.UrlNoPad)?
+    check_identity_claims(payload.view_of(),client,nonce,now)?
+}
+
+test "OIDC validates the issuer, subject, audience, authorized party, nonce and lifetime" {
+    let claims = r#"{"sub":"user","iss":"https://auth.openai.com","aud":["client","other"],"azp":"client","iat":100,"exp":200,"nonce":"abc"}"#
+    assert check_identity_claims(claims,"client","abc",150)?.subject == "user"
+    let other: Option<Identity> = try check_identity_claims(claims,"other","abc",150)
+    let expired: Option<Identity> = try check_identity_claims(claims,"client","abc",200)
+    let wrong: Option<Identity> = try check_identity_claims(claims,"client","xyz",150)
+    let issuer: Option<Identity> = try check_identity_claims(claims.replace("auth.openai.com","example.org"),"client","abc",150)
+    let empty: Option<Identity> = try check_identity_claims(claims.replace("user"," "),"client","abc",150)
+    assert other.is_none() && expired.is_none() && wrong.is_none() && issuer.is_none() && empty.is_none()
+}

@@ -1,3 +1,29 @@
+# Habibi v0.10.0
+
+Habibi Blood joins the Rust client in this release. Install both side by side
+on Linux x86-64 or ARM64:
+
+```sh
+curl -fsSL https://habibiailabs.github.io/habibi-code/install.sh | HABIBI_VARIANT=blood sh
+habibi-blood login chatgpt
+habibi-blood --provider chatgpt
+```
+
+- Choose **Use your ChatGPT plan** during browser sign-in. Blood supports named profiles, account-specific models and streaming via the public Responses API. Existing Rust or Codex logins stay separate.
+- Use Claude or local Ollama with the same Blood agent loop. The terminal supports editing, live steering, queued follow-ups, tool review, model selection and session resume.
+- Build and develop in [`blood/`](https://github.com/HabibiAILabs/habibi-code/tree/v0.10.0/blood). CI exercises the two clients together with terminal and journal interoperability tests.
+
+The Blood archives require glibc, `libcurl.so.4` and `libcrypto.so.3` (Ubuntu
+24.04 baseline). The default installer still installs `habibi` for Linux or macOS.
+Blood uses separate preferences and session directories, but shares Claude
+credentials and user MCP configuration with Rust. Review configured servers:
+tools and MCP processes run with your account's permissions.
+
+See the [Blood guide](https://github.com/HabibiAILabs/habibi-code/blob/v0.10.0/blood/README.md)
+for build dependencies, shortcuts, and session compatibility limits.
+
+---
+
 # Habibi v0.9.1
 
 Rich Markdown tables and inline image/HTML previews.

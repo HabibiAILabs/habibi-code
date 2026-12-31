@@ -1,0 +1,144 @@
+namespace habibi_blood
+
+struct ServerConfig {
+    name: str
+    disabled: bool = false
+    command: str = ""
+    args: Vec<str> = []
+    env: Vec<(str,str)> = []
+    url: str = ""
+    bearer: str = ""
+    filter: Filters = Filters { toolsListChanged: true }
+    legacy: bool = false
+}
+@derive(std.Json)
+struct Filters {
+    toolsListChanged: bool = false
+    resourcesListChanged: bool = false
+    promptsListChanged: bool = false
+    resourceSubscriptions: Vec<str> = []
+}
+struct Frames {
+    line: std.bytes.Bytes
+    event: str = ""
+    json: bool = false
+}
+fn frames() -> Frames { Frames { line: std.bytes.Bytes.new() } }
+linear struct Connection {
+    server: ServerConfig
+    child: Option<std.sys.IoChild>
+    incoming: Frames
+    serial: u64 = 0
+    version: str = "2025-11-25"
+    session: str = ""
+    dirty: bool = true
+    has_tools: bool = true
+    stale: bool = false
+    state: str = "legacy"
+    subscription: u64 = 0
+    listen: u64 = 0
+    accepted: Filters = Filters {}
+    notices: u64 = 0
+    bytes: u64 = 0
+    retries: u64 = 0
+    connected: u64 = 0
+    tools: Vec<ToolSpec> = []
+}
+linear struct Connections {
+    entries: Vec<Connection>
+    ready: bool = false
+}
+fn empty_connections() -> Connections { Connections { entries: Vec.new_linear<Connection>() } }
+fn disconnect(move client: Connection) needs { std.sys.Process, Http } {
+    if client.listen != 0 { Http.close(client.listen) }
+    let id = client.subscription
+    match move client {
+        Connection { child, .. } => match move child {
+            .Some(c) => {
+                if id != 0 {
+                    let cancel = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id}}\n"
+                    if (try c.write_some(cancel)).is_ok() {
+                        c.close_stdin()
+                        let _ = c.wait_within(50000000) ?? .None
+                    }
+                }
+                c.abort()
+            }, .None => ()
+        }
+    }
+}
+fn disconnect_all(move clients: Connections) needs { std.sys.Process, Http } {
+    match move clients {
+        Connections { entries, .. } => { Vec.drain_with(move entries) { move client => disconnect(move client) } }
+    }
+}
+fn release_connections(move state: std.sync.Shared<std.sync.Mutex<Connections>>) needs { std.sys.Process, Http } {
+    std.sync.Shared.release_mutex_with<Connections>(move state,|move peers: Connections| { disconnect_all(move peers) })
+}
+service Mcp {
+    fn reset();
+    fn status() -> str;
+    fn discover(mut stream: RunStream) -> Vec<ToolSpec> fails { ProviderError };
+    fn invoke(server: str, call: Function, mut stream: RunStream) -> ToolResult;
+}
+layer ConnectedMcp: Mcp needs { std.sys.Process, std.sys.Env, McpSettings, std.sys.Clock, Http, RunEvents, McpAuth } {
+    let state: std.sync.Shared<std.sync.Mutex<Connections>> = std.sync.Shared.new_mutex<Connections>(empty_connections())
+    defer release_connections(move state)
+    fn reset() {
+        std.sync.Shared.with_mutex<Connections,()>(state, |mut peers: Connections| {
+            disconnect_all(std.mem.replace(mut peers,empty_connections()))
+        })
+    }
+    fn status() -> str {
+        std.sync.Shared.with_mutex<Connections,str>(state, |mut peers: Connections| {
+            if !peers.ready { "MCP will read user configuration on the next prompt." } else {
+                let lines: Vec<str> = []
+                for entry in peers.entries {
+                    let transport = if entry.server.url.is_empty() { "stdio" } else { "HTTP" }
+                    let status = if entry.stale { "stale" } else { entry.state.clone() }
+                    lines.push("${entry.server.name} · $transport · ${entry.tools.len()} tools · ${entry.version} · $status · ${entry.notices} notifications")
+                }
+                if lines.is_empty() { "No configured MCP servers." } else { std.text.join(lines,"\n") }
+            }
+        })
+    }
+    fn discover(mut stream: RunStream) -> Vec<ToolSpec> fails { ProviderError } {
+        let error = ""
+        let tools = std.sync.Shared.with_mutex<Connections,Vec<ToolSpec>>(state, |mut peers: Connections| {
+            try {
+                collect_tools(mut peers,mut stream)?
+            } catch {
+                ProviderError { message } => {
+                    disconnect_all(std.mem.replace(mut peers,empty_connections()))
+                    error = message.clone()
+                    []
+                },
+                ProtocolError { .. } | std.sys.IoError { .. } | std.json.Bad { .. } | std.Malformed { .. } => {
+                    disconnect_all(std.mem.replace(mut peers,empty_connections()))
+                    error = "MCP connection or discovery failed. Check mcp.json, or use /settings mcp off."
+                    []
+                }
+            }
+        })
+        if !error.is_empty() { fail ProviderError { message: error } }
+        tools
+    }
+    fn invoke(server: str, call: Function, mut stream: RunStream) -> ToolResult {
+        RunEvents.begin(mut stream)
+        defer RunEvents.end(mut stream)
+        std.sync.Shared.with_mutex<Connections,ToolResult>(state, |mut peers: Connections| {
+            try {
+                let text = if call.name.starts_with("mcp__") {
+                    invoke_registered(mut peers,call,mut stream)?
+                } else { invoke_legacy(server,call,mut stream)? }
+                let failed = std.json.Cursor.new(text).bool_or("isError",false)?
+                ToolResult { output: text, failed }
+            } catch {
+                ProtocolError { .. } | ProviderError { .. } | std.sys.IoError { .. } | std.json.Bad { .. } | std.Malformed { .. } | NotFound { .. } => {
+                    disconnect_all(std.mem.replace(mut peers,empty_connections()))
+                    ToolResult { output: "MCP call failed. Check server, arguments and access before retrying.", failed: true }
+                }
+            }
+        })
+    }
+}

@@ -1,0 +1,86 @@
+namespace habibi_blood
+
+// A model listing can be outstanding while a different request streams. Poll
+// it once per frame; the dialog stays editable even if Ollama is unreachable.
+service ModelPicker {
+    fn poll(provider: str, url: str) -> Option<Vec<ModelChoice>> fails { ProviderError };
+    fn reset();
+}
+struct Listing { handle: u64 = 0, status: i32 = 0, body: std.bytes.Bytes }
+fn clear_listing(mut state: Listing) needs { Http } {
+    if state.handle != 0 { Http.close(state.handle) }
+    state.handle = 0
+    state.status = 0
+    state.body.clear()
+}
+fn read_listing(mut state: Listing, provider: str, url: str) -> Option<Vec<ModelChoice>> needs { Http, Accounts }
+    fails { ProviderError, std.Malformed, std.json.Bad, InvalidArguments } {
+    if state.handle == 0 {
+        if provider == "codex" {
+            let token = Accounts.get("codex")?
+            state.handle = start_http("https://api.openai.com/v1/models","",["Authorization: Bearer $token","Accept: application/json"],15)?
+        } else { state.handle = start_http("$url/api/tags","",["Content-Type: application/json"],15)? }
+    }
+    let buf = std.bytes.Bytes.zeroed(65536)
+    let n = Http.next(state.handle,mut buf.slice_mut(0,65536),mut state.status)
+    if n == -1 && state.status == 200 {
+        let raw = state.body.to_str()?
+        return .Some(if provider == "codex" { plan_models(raw)? } else { plain_models(names(raw)?) })
+    }
+    if provider == "codex" && state.status >= 300 { fail ProviderError { message: plan_failure(state.status,"","") } }
+    if n < 0 || state.status >= 300 || state.body.len()+n.to_u64() > 4194304 { fail InvalidArguments {} }
+    state.body.push_bytes(buf.view_of()[0..n.to_u64()])
+    .None
+}
+layer LocalModelPicker: ModelPicker needs { Http, Accounts } {
+    let state: std.sync.Shared<std.sync.Mutex<Listing>> = std.sync.Shared.new_mutex<Listing>(Listing { body: std.bytes.Bytes.new() })
+    fn reset() { std.sync.Shared.with_mutex<Listing,()>(state,|mut item: Listing| { clear_listing(mut item) }) }
+    fn poll(provider: str, url: str) -> Option<Vec<ModelChoice>> fails { ProviderError } {
+        let error = ""
+        let result = std.sync.Shared.with_mutex<Listing,Option<Vec<ModelChoice>>>(state,|mut item: Listing| {
+            let models = try { read_listing(mut item,provider,url)? } catch {
+                ProviderError { message } => { error = message.clone(); .None },
+                std.json.Bad { .. } | InvalidArguments { .. } | std.Malformed { .. } => { error = "Model discovery failed. Check the server and account access."; .None }
+            }
+            if !error.is_empty() || models.is_some() { clear_listing(mut item) }
+            models
+        })
+        if !error.is_empty() { fail ProviderError { message: error } }
+        result
+    }
+}
+fn request_models(mut e: Editor, model_only: bool) {
+    if e.form.provider == "ollama" || e.form.provider == "codex" {
+        if !e.lookup { remember(mut e,"Habibi",if e.form.provider == "codex" { "Loading ChatGPT plan models…" } else { "Discovering installed Ollama models…" }) }
+        e.lookup = true
+    } else if !model_only {
+        let choices = std.text.join([model_label(item) for item in e.form.choices],"\n")
+        remember(mut e,"Bundled subscription models","$choices\n/model: Ctrl-N/P selects a model; Enter saves it.")
+    }
+    e.dirty = true
+}
+fn poll_models(mut e: Editor) needs { ModelPicker } {
+    if !e.lookup { return }
+    let choices = try { ModelPicker.poll(e.form.provider,e.endpoint)? } catch {
+        ProviderError { message } => {
+            remember(mut e,"Habibi",message)
+            if e.panel.kind == "settings" { e.panel.error = message.clone() }
+            e.lookup = false
+            e.dirty = true
+            return
+        }
+    }
+    if choices is .Some(items) {
+        e.form.choices = items.clone()
+        if e.panel.kind == "settings" {
+            e.panel.edit.choices = items.clone()
+            let keys = std.mem.take(mut e.panel.edit.pending_keys)
+            if !items.is_empty() { for key in keys { cycle_choice(mut e.panel.edit,key) } }
+        }
+        let list = if items.is_empty() { "No available models." } else { std.text.join([model_label(item) for item in items],"\n") }
+        let title = if e.form.provider == "codex" { "ChatGPT plan models" } else { "Installed Ollama models" }
+        remember(mut e,title,"$list\n/model: Ctrl-N/P selects a model; Enter saves it.")
+        e.lookup = false
+        e.dirty = true
+    }
+}

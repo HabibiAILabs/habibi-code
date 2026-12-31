@@ -1,0 +1,99 @@
+namespace habibi_blood
+// Only reconstruct known static tags. Never pass arbitrary attributes to Chromium.
+fn static_tag(raw: str) -> str {
+    let tag = raw.trim()
+    for name in ["div","section","p","h1","h2","h3","h4","h5","h6","span","b","strong","em","i","small","pre","code","table","thead","tbody","tr","th","td","ol","ul","li","br","hr","article","header","footer","main","blockquote"] {
+        if tag == name || tag == "/$name" { return "<$tag>" }
+        let prefix = "$name style=\""
+        if tag.starts_with(prefix) && tag.ends_with("\"") && tag.len() > prefix.len() {
+            let css = tag[prefix.len()..tag.len()-1].clone()
+            for bad in ["\"","<",">","&","\\","@","/","url","image-set"] {
+                if std.text.ascii_lower_str(css).contains(bad) { return "<$name>" }
+            }
+            return "<$name style=\"$css\">"
+        }
+    }
+    ""
+}
+fn static_body(source: str) -> str {
+    let html = ""
+    let first = true
+    for part in source.split("<") {
+        if first { first = false; html.push(part); continue }
+        let end = part.find(">") ?? part.len()
+        if end < part.len() {
+            html.push(static_tag(part[0..end]))
+            html.push(part[end+1..part.len()])
+        } else { html.push("&lt;$part") }
+    }
+    html
+}
+fn clean_preview(dir: str) needs { std.os.Libc } {
+    if (try std.os.remove_all(dir)).is_err() { return }
+}
+fn screenshot_html(source: str) -> str needs { std.os.Libc, std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    let dir = std.os.temp_dir("/tmp","habibi-preview")?
+    defer clean_preview(dir)
+    let head = r#"<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><style>html{background:#181818;color:#eee;font:16px sans-serif}body{margin:16px;overflow:hidden}*{box-sizing:border-box}table{border-collapse:collapse}td,th{border:1px solid #666;padding:8px}</style><body>"#
+    std.sys.Fs.write_atomic("$dir/index.html","$head${static_body(source)}</body>")?
+    let browser = if std.sys.Fs.exists("/usr/bin/google-chrome")? { "/usr/bin/google-chrome" } else { "/usr/bin/chromium" }
+    let cmd = std.sys.command(browser)
+    for arg in ["--headless","--disable-gpu","--hide-scrollbars","--no-first-run","--disable-background-networking","--disable-extensions","--disable-sync","--disable-component-update","--disable-default-apps","--mute-audio","--host-resolver-rules=MAP * ~NOTFOUND","--user-data-dir=$dir/profile","--window-size=800,480","--force-device-scale-factor=1","--screenshot=$dir/preview.png","file://$dir/index.html"] { std.sys.arg(mut cmd,arg) }
+    cmd.timeout_ns = 8000000000
+    let out = std.sys.run_bytes(cmd,65536)?
+    if out.timed_out || out.status != .Code(0) { return "" }
+    let png = std.sys.Fs.read_regular_bounded_nofollow("$dir/preview.png",8388608)?
+    if !png_header(png.view_of()) { return "" }
+    kitty(png.view_of())
+}
+fn local_file(path: str) -> bool needs { std.sys.Fs } {
+    if !allowed_path(path) || path.contains(":") || path.len() > 1024 { return false }
+    let prefix = ""
+    for part in path.split("/") {
+        prefix.push(part)
+        let kind = try { std.sys.Fs.lstat(prefix)?.kind } catch { std.sys.IoError { .. } => { return false } }
+        if kind == .Symlink { return false }
+        prefix.push("/")
+    }
+    true
+}
+fn preview_line(mut p: Paint, line: str) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if p.count >= 8 { return }
+    if p.code {
+        if p.html && line.trim() == "```" {
+            p.html = false
+            p.count += 1
+            let image = screenshot_html(p.source) ?? ""
+            cache_picture(mut p.pics,image,p.source,800,480)
+            p.source = ""
+            if !image.is_empty() && !p.retained { std.sys.Stdio.write_out("\n$image\n")? }
+        } else if p.html {
+            if p.source.len()+line.len()+1 > 131072 { p.html = false; p.source = "" }
+            else { p.source.push("$line\n") }
+        }
+        return
+    }
+    if line.starts_with("```") { p.html = line.trim() == "```html-render"; return }
+    if !line.contains("![") || line.contains("`") { return }
+    let first = true
+    for part in line.split("![") {
+        if first { first = false; continue }
+        let start = part.find("](") ?? { continue }
+        let rest = part[start+2..part.len()]
+        let end = rest.find(")") ?? { continue }
+        let path = rest[0..end]
+        if !local_file(path) { continue }
+        p.count += 1
+        let png = load_image(path)
+        if png_header(png.view_of()) {
+            let image = kitty(png.view_of())
+            cache_picture(mut p.pics,image,line,png_dim(png.view_of(),16),png_dim(png.view_of(),20))
+            if !p.retained { std.sys.Stdio.write_out("\n$image\n")? }
+        }
+        if p.count >= 8 { break }
+    }
+}
+test "static HTML has no active tags, external URLs or events" {
+    assert static_body("<script>x</script><img src='https://example.org'><div style=\"background:url(file:///x)\">ok</div>") == "x<div>ok</div>"
+    assert static_body("<b onclick='x'>hi</b>") == "hi</b>"
+}

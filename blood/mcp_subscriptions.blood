@@ -1,0 +1,94 @@
+namespace habibi_blood
+
+fn filter_json(f: Filters) -> str {
+    let fields: Vec<str> = []
+    if f.toolsListChanged { fields.push("\"toolsListChanged\":true") }
+    if f.resourcesListChanged { fields.push("\"resourcesListChanged\":true") }
+    if f.promptsListChanged { fields.push("\"promptsListChanged\":true") }
+    if !f.resourceSubscriptions.is_empty() { fields.push("\"resourceSubscriptions\":${std.json.encode(f.resourceSubscriptions)}") }
+    "{${std.text.join(fields,",")}}"
+}
+fn is_subset(accepted: Filters, wanted: Filters) -> bool {
+    if accepted.toolsListChanged && !wanted.toolsListChanged { return false }
+    if accepted.resourcesListChanged && !wanted.resourcesListChanged { return false }
+    if accepted.promptsListChanged && !wanted.promptsListChanged { return false }
+    for uri in accepted.resourceSubscriptions { if !wanted.resourceSubscriptions.contains(uri) { return false } }
+    true
+}
+fn subscription_id(params: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    params.field("_meta")?.field("io.modelcontextprotocol/subscriptionId")?.as_u64()?
+}
+fn notification(mut conn: Connection, msg: std.json.Cursor, method: str) -> Option<str> fails { ProtocolError, std.json.Bad } {
+    if msg.get_field("id")?.is_some() { fail ProtocolError {} }
+    if method == "notifications/message" || method == "notifications/progress" { return .None }
+    if conn.version != "2026-07-28" {
+        if method == "notifications/tools/list_changed" && conn.server.filter.toolsListChanged { conn.dirty = true }
+        conn.notices += 1
+        return .None
+    }
+    let params = msg.field("params")?
+    if conn.subscription == 0 || subscription_id(params)? != conn.subscription { fail ProtocolError {} }
+    if method == "notifications/subscriptions/acknowledged" {
+        if conn.state != "waiting" { fail ProtocolError {} }
+        let selected = try { parse_filter(params.field("notifications")?.decode<std.json.Value>()?)? } catch {
+            InvalidArguments { .. } => { fail ProtocolError {} }, _ => ?
+        }
+        if !is_subset(selected,conn.server.filter) { fail ProtocolError {} }
+        conn.accepted = selected
+        conn.state = "subscribed"
+        return .Some("ack")
+    }
+    if conn.state != "subscribed" { fail ProtocolError {} }
+    if method == "notifications/tools/list_changed" && conn.accepted.toolsListChanged { conn.dirty = true }
+    else if !(method == "notifications/resources/list_changed" && conn.accepted.resourcesListChanged) &&
+        !(method == "notifications/prompts/list_changed" && conn.accepted.promptsListChanged) &&
+        !(method == "notifications/resources/updated" && conn.accepted.resourceSubscriptions.contains(params.field("uri")?.as_str()?)) {
+        fail ProtocolError {}
+    }
+    conn.notices += 1
+    .None
+}
+fn mcp_result(mut conn: Connection, line: str) -> Option<str> fails { ProtocolError, std.json.Bad } {
+    let msg = std.json.Cursor.new(line)
+    if msg.field("jsonrpc")?.as_str()? != "2.0" { fail ProtocolError {} }
+    if msg.opt_field("method")? is .Some(method) { return notification(mut conn,msg,method.as_str()?)? }
+    let id = msg.field("id")?.as_u64()?
+    if id == conn.subscription && conn.state == "subscribed" {
+        let final = msg.field("result")?
+        if final.field("resultType")?.as_str()? != "complete" || subscription_id(final)? != id { fail ProtocolError {} }
+        conn.state = "closed"
+        conn.subscription = 0
+        return .None
+    }
+    if id != conn.serial { fail ProtocolError {} }
+    if msg.opt_field("error")? is .Some(error) {
+        if error.field("code")?.as_i64()? == -32601 && (conn.state == "probing" || conn.state == "waiting") {
+            return .Some("unsupported")
+        }
+        fail ProtocolError {}
+    }
+    if conn.state == "waiting" { fail ProtocolError {} }
+    let result = msg.field("result")?.decode<std.json.Value>()?
+    if !result.is_object() { fail ProtocolError {} }
+    .Some(std.json.encode(result))
+}
+fn modern_params(params: str, serial: u64) -> str {
+    let meta = "{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"habibi\",\"version\":\"${app_version()}\"},\"io.modelcontextprotocol/clientCapabilities\":{},\"progressToken\":$serial}"
+    let sep = if params == "{}" { "" } else { "," }
+    "${params[0..params.len()-1]}$sep\"_meta\":$meta}"
+}
+fn subscribe(mut client: Connection, mut stream: RunStream, deadline: u64)
+    needs { McpAuth, std.sys.Process, std.sys.Clock, Http, RunEvents }
+    fails { ProtocolError, ProviderError, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let filters = filter_json(client.server.filter)
+    client.state = "static"
+    if filters == "{}" { return }
+    client.state = "waiting"
+    client.subscription = client.serial+1
+    let end = std.num.min<u64>(deadline,std.sys.Clock.now()+10000000000)
+    let ack = mcp_exchange(mut client,mut stream,"subscriptions/listen","{\"notifications\":$filters}",end)?
+    if ack == "unsupported" {
+        client.subscription = 0
+        client.state = "static"
+    } else if ack != "ack" { fail ProtocolError {} }
+}

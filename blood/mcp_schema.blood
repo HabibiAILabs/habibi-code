@@ -1,0 +1,60 @@
+namespace habibi_blood
+
+// Check the common input shapes locally before forwarding a call. Keep the
+// original JSON Schema intact for the provider and the server's full validator.
+fn matches_type(value: std.json.Value, name: str) -> bool {
+    if name == "object" { return value.is_object() }
+    if name == "array" { return value is .List }
+    if name == "integer" { return value.as_i64().is_some() || value.as_u64().is_some() }
+    if name == "number" { return value is .Number }
+    if name == "string" { return value is .Str }
+    if name == "boolean" { return value is .Bool }
+    name == "null" && value.is_null()
+}
+fn matches_input(schema: std.json.Value, value: std.json.Value, depth: u64 = 0) -> bool {
+    if depth > 64 { return false }
+    if schema is .Bool { value: accepted } { return accepted }
+    if !schema.is_object() { return false }
+    if schema.get_view("type") is .Some(kind) {
+        if kind is .List { items } {
+            let matched = false
+            for i in 0..items.len() { if matches_type(value,items[i].as_str() ?? "") { matched = true } }
+            if !matched { return false }
+        } else if !matches_type(value,kind.as_str() ?? "") { return false }
+    }
+    if schema.get_view("enum") is .Some(choices) {
+        let .List { items } = choices else { return false }
+        let matched = false
+        for i in 0..items.len() { if items[i] == value { matched = true } }
+        if !matched { return false }
+    }
+    if value is .List { items } && schema.get_view("items") is .Some(element) {
+        for i in 0..items.len() { if !matches_input(element,items[i],depth+1) { return false } }
+    }
+    if value is .Object { keys, values } {
+        if schema.get_view("required") is .Some(names) {
+            let .List { items } = names else { return false }
+            for i in 0..items.len() {
+                let .Some(name) = items[i].as_str() else { return false }
+                if value.get_view(name).is_none() { return false }
+            }
+        }
+        let seen: Set<str> = Set.new()
+        for i in 0..keys.len() {
+            if !seen.insert(keys[i].clone()) { return false }
+            if schema.get_view("properties") is .Some(props) && props.get_view(keys[i]) is .Some(field) {
+                if !matches_input(field,values[i],depth+1) { return false }
+            } else if schema.get_view("additionalProperties") is .Some(extra) && schema.get_view("patternProperties").is_none() {
+                if !matches_input(extra,values[i],depth+1) { return false }
+            }
+        }
+    }
+    true
+}
+test "MCP inputs respect nested properties, required fields and enums" {
+    let schema = std.json.decode<std.json.Value>(r#"{"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","items":{"type":"string","enum":["a","b"]}}}}"#)?
+    assert matches_input(schema,std.json.decode<std.json.Value>(r#"{"items":["a","b"]}"#)?)
+    for input in ["{}",r#"{"items":[2]}"#,r#"{"items":["other"]}"#,r#"{"items":[],"extra":1}"#,r#"{"items":false,"items":[]}"#] {
+        assert !matches_input(schema,std.json.decode<std.json.Value>(input)?)
+    }
+}

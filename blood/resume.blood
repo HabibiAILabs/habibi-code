@@ -1,0 +1,109 @@
+namespace habibi_blood
+
+struct SessionPreview { path: str, label: str, modified: i64, excerpt: str = "" }
+service SessionBrowser {
+    fn recent(current: str, query: str) -> Vec<SessionPreview> fails { ProviderError };
+}
+layer WorkspaceSessions: SessionBrowser needs { std.sys.FsSys, std.sys.Fs, std.os.Libc, std.sys.Env } {
+    fn recent(current: str, query: str) -> Vec<SessionPreview> fails { ProviderError } {
+        try { recent_sessions(current,query)? } catch {
+            _ => { fail ProviderError { message: "Cannot read the workspace session list." } }
+        }
+    }
+}
+fn preview_session(path: str, cwd: str, mut excerpt: str) -> str needs { std.os.Libc }
+    fails { std.os.Errno, std.Malformed, std.json.Bad, InvalidArguments } {
+    let fd = std.os.open(path,std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC,0)?
+    errdefer { drop_socket(move fd) }
+    let data = std.bytes.Bytes.zeroed(65536)
+    let n = fd.pread(mut data.slice_mut(0,65536),0)?
+    let raw = std.text.from_utf8_lossy(data.view_of()[0..n])
+    let lines = raw.lines()
+    if lines.is_empty() { fail InvalidArguments {} }
+    let head = std.json.Cursor.new(lines[0])
+    if head.field("record")?.as_str()? != "header" || head.field("version")?.as_u64()? != 1 { fail InvalidArguments {} }
+    let config = head.field("config")?
+    if config.field("workspace")?.as_str()? != cwd { fail InvalidArguments {} }
+    let id = std.Uuid.parse(head.field("id")?.as_str()?)?.text()
+    let model = config.field("model")?.as_str()?
+    let first = ""
+    excerpt = "Session: $id\nModel: ${visible(model)}\nPath: ${visible(path)}\n"
+    for i in 1..lines.len() {
+        let item = std.json.Cursor.new(lines[i])
+        let text = try {
+            if item.field("record")?.as_str()? != "message" { continue }
+            let msg = item.field("message")?
+            let kind = msg.field("type")?.as_str()?
+            if kind != "user" && kind != "assistant" { continue }
+            let body = msg.field("text")?.as_str()?
+            if kind == "user" && first.is_empty() { first = fit_bar(body,160) }
+            "$kind: ${visible(body)}"
+        } catch { std.json.Bad { .. } => { break } }
+        excerpt.push("\n$text\n")
+        if excerpt.len() >= 16384 { break }
+    }
+    if first.is_empty() { first = "(no preview)" }
+    drop_socket(move fd)
+    "${id[0..8]} · ${fit_bar(model,60)} · $first"
+}
+fn recent_sessions(current: str, query: str) -> Vec<SessionPreview> needs { std.sys.Env, std.sys.FsSys, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, InvalidArguments } {
+    let cwd = workspace()?
+    let root = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.local/share"
+    if !root.starts_with("/") { fail InvalidArguments {} }
+    let paths: Vec<SessionPreview> = []
+    let seen: Set<str> = Set.new()
+    for dir in ["$root/habibi-blood/sessions","$root/habibi/sessions",std.path.parent(current) ?? ""] {
+        if dir.is_empty() || !seen.insert(dir.clone()) { continue }
+        let files = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => { continue } }
+        for entry in files {
+            if !entry.name.ends_with(".jsonl") { continue }
+            let path = "$dir/${entry.name}"
+            if path == current { continue }
+            let stat = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => { continue } }
+            if stat.kind != .File || stat.len > 134217728 { continue }
+            paths.push(SessionPreview { path, label: "", modified: stat.modified.ns })
+        }
+    }
+    paths.sort_by(|a: SessionPreview, b: SessionPreview| {
+        if a.modified > b.modified { .Less } else if a.modified == b.modified { .Equal } else { .Greater }
+    })
+    let result: Vec<SessionPreview> = []
+    let search = std.text.ascii_lower_str(query)
+    for i in 0..std.num.min<u64>(1000,paths.len()) {
+        let entry = paths[i].clone()
+        entry.label = try { preview_session(entry.path,cwd,mut entry.excerpt)? } catch {
+            std.os.Errno { .. } | std.Malformed { .. } | std.json.Bad { .. } | InvalidArguments { .. } => { continue }
+        }
+        if !search.is_empty() && !std.text.ascii_lower_str(entry.label).contains(search) { continue }
+        result.push(entry)
+        if result.len() == 100 { break }
+    }
+    result
+}
+fn switch_session(mut session: Session, mut journal: Journal, mut stream: RunStream, mut ed: Editor, path: str)
+    needs { SessionStore, SecretMenu, SkillFiles } fails { ProviderError } {
+    let next = Session {
+        target: ModelTarget { backend: Backend {}, model: "" },
+        limits: Limits {}, skills: Skills { loaded: Map.new() },
+        server: session.server.clone(),
+    }
+    let id = ""
+    let replacement = SessionStore.open(path,true,mut next,mut id)?
+    let old = std.mem.replace(mut journal,move replacement)
+    SessionStore.close(move old)
+    let _ = SecretMenu.local("/secret clear",false)
+    SkillFiles.scan(mut next.skills)
+    session = next
+    stream.session = id
+    stream.q.steer.clear()
+    stream.q.follow.clear()
+    stream.q.pics.clear()
+    stream.q.local_commands.clear()
+    stream.q.settings = ""
+    stream.q.preview = ""
+    let active = ed.ui.enabled
+    ed = editor()
+    ed.ui.enabled = active
+    for row in session.history { remember_row(mut ed,row,true) }
+}

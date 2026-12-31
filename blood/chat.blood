@@ -1,0 +1,369 @@
+namespace habibi_blood
+
+fn remember_row(mut ed: Editor, row: ChatMessage, seed: bool) {
+    match row {
+        .User { text, .. } => {
+            remember(mut ed,"You",text)
+            if seed { save_history(mut ed,text) }
+        },
+        .Assistant { reply } => {
+            if !reply.text.is_empty() { remember(mut ed,"Habibi",reply.text) }
+            for call in reply.calls { remember(mut ed,"› ${call.name}",fit_bar(std.json.encode(call.arguments),160)) }
+        },
+        .Tool { name, failed, output, .. } => { remember(mut ed,if failed { "$name · failed" } else { "$name · completed" },fit_bar(output,160)) },
+    }
+}
+fn inspect_session(session: Session) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("System: ${visible(session.target.backend.system)}\n${visible(skill_context(session.skills))}\n${visible(session.context)}Active context:\n")?
+    inspect_rows(session.history)?
+    if !session.audit.is_empty() {
+        std.sys.Stdio.write_out("Archived and child tool calls (outside active context):\n")?
+        inspect_rows(session.audit)?
+    }
+}
+fn inspect_row(row: ChatMessage) -> str {
+    visible(match row {
+            .User { text, .. } => "user: $text",
+            .Assistant { reply } => {
+                let calls = if reply.calls.is_empty() { "" } else { "\n${std.json.encode(reply.calls)}" }
+                "assistant: ${reply.text}$calls"
+            },
+            .Tool { name, id, output, failed, .. } => "$name ($id, error=$failed): $output",
+    })
+}
+fn inspect_rows(rows: Vec<ChatMessage>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for row in rows { std.sys.Stdio.write_out("${inspect_row(row)}\n")? }
+}
+fn active_preview(session: Session) -> str {
+    let lines: Vec<str> = []
+    let bytes: u64 = 0
+    let i = session.history.len()
+    while i > 0 && bytes < 65536 {
+        i -= 1
+        let line = inspect_row(session.history[i])
+        if bytes+line.len() > 65536 { line = "${line[0..std.text.floor_char_boundary(line,65536-bytes)]}…" }
+        bytes += line.len()+1
+        lines.push(line)
+    }
+    lines.reverse()
+    "Recent context at last model request:\n${std.text.join(lines,"\n")}\n"
+}
+fn local_command(mut session: Session, journal: Journal, mut stream: RunStream, mut ed: Editor, prompt: str)
+    -> bool needs { Ai, McpSettings, Mcp, SkillFiles, TerminalReports, SessionStore, SettingsStore, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, ProviderError } {
+    if preview_command(mut ed,prompt,stream.q.keyboard)? { return true }
+    if prompt == "/skills" {
+        if session.skills.catalog.is_empty() { notice(mut ed,"No workspace skills.")? }
+        for skill in session.skills.catalog { notice(mut ed,"${skill.name}: ${visible(skill.description)}")? }
+    } else if prompt == "/help" {
+        notice(mut ed,help_text())?
+    } else if prompt == "/update" {
+        notice(mut ed,"Habibi Blood ${app_version()} · https://github.com/HabibiAILabs/habibi-code/releases/latest\nInstall: curl -fsSL https://habibiailabs.github.io/habibi-code/install.sh | HABIBI_VARIANT=blood sh")?
+    } else if prompt == "/mcp" && ed.ui.enabled {
+        try {
+            let draft = McpSettings.draft()?
+            let servers = mcp_rows(draft)?
+            ed.panel = Panel { kind: "mcp", manager: Manager { original: draft.clone(), draft, servers } }
+        } catch {
+            ProviderError { message } => { notice(mut ed,message)? },
+            std.json.Bad { .. } | InvalidArguments { .. } => { notice(mut ed,"Invalid MCP configuration.")? }
+        }
+    } else if prompt == "/mcp" || prompt == "/mcp reload" {
+        if prompt == "/mcp reload" { Mcp.reset() }
+        let status = if session.prefs.mcp_enabled { Mcp.status() } else { "MCP disabled." }
+        notice(mut ed,"$status\n/mcp list · /mcp reload · /mcp enable|disable NAME · /settings mcp on|off")?
+    } else if prompt.starts_with("/mcp ") {
+        let args = prompt[1..prompt.len()].clone().split(" ")
+        if args.len() < 2 || (args[1] != "list" && args[1] != "enable" && args[1] != "disable") {
+            notice(mut ed,"See /mcp. Use habibi-blood mcp on the command line to add, remove or authenticate servers.")?
+            return true
+        }
+        let message = try {
+            let result = McpSettings.manage(args)?
+            if args[1] != "list" { Mcp.reset() }
+            result
+        } catch { ProviderError { message } => message.clone() }
+        notice(mut ed,message)?
+    } else if prompt == "/preview" && stream.q.keyboard {
+        if ed.ui.enabled {
+            if ed.pics.is_empty() { notice(mut ed,"No previews available.")? }
+            else { ed.panel = Panel { kind: "preview", selected: ed.pics.len()-1 } }
+        } else if std.os.term_exit_enter_raw(0,1) == 0 {
+            defer end_watch(true)
+            review(mut ed)?
+            ed.ui.width = 0
+        }
+    } else if ed.ui.enabled && (prompt == "/settings" || prompt == "/model" || prompt == "/models") {
+        if prompt != "/settings" || ed.form.provider == "codex" { request_models(mut ed,prompt == "/model") }
+        if prompt != "/models" { open_settings(mut ed,prompt == "/model") }
+    } else if prompt == "/model" || prompt == "/models" {
+        let list = try { model_list(session.target.backend)? } catch { ProviderError { message } => "$message\n" }
+        std.sys.Stdio.write_out(list)?
+    } else if prompt == "/status" {
+        notice(mut ed,"${provider_label(session.target.backend.provider)} · ${visible(session.target.model)} · Session: ${visible(journal.path)}")?
+        if stream.listener.is_some() { notice(mut ed,"Control socket: ${stream.socket}")? }
+    } else if prompt == "/settings" {
+        std.sys.Stdio.write_out(settings_text(session))?
+    } else if prompt == "/compact" {
+        stream.q.cancel = ""
+        if stream.q.keyboard {
+            TerminalReports.status(.Compacting)
+            ed.ui.activity = "Compacting context"
+            stream.q.ed = std.mem.replace(mut ed,editor())
+        }
+        let ok = compact_context(mut session,mut stream,journal)?
+        if stream.q.keyboard {
+            ed = std.mem.replace(mut stream.q.ed,editor())
+            TerminalReports.status(.Idle)
+            if stream.cancelled() { stream.q.follow.clear(); stream.q.steer.clear() }
+            else { for text in stream.q.follow { stream.q.steer.push(text.clone()) }; stream.q.follow = std.mem.take(mut stream.q.steer) }
+        }
+        notice(mut ed,if ok { "Context compacted." } else { "Compaction unavailable or did not reduce context. History unchanged." })?
+    } else if prompt.starts_with("/model ") || prompt.starts_with("/settings ") {
+        if prompt.starts_with("/model ") {
+            let model = prompt[7..prompt.len()].trim()
+            if model.is_empty() || model.len() > 1024 { return true }
+            session.target.model = model
+        } else if !adjust(mut session,prompt) { notice(mut ed,"Invalid setting. See /settings.")?; return true }
+        if !session.prefs.mcp_enabled { Mcp.reset() }
+        if journal.path.ends_with(".jsonl") {
+            SessionStore.append(journal,.Settings { model: session.target.model.clone(), limits: session.limits, skills: session.skills.clone(), prefs: session.prefs })?
+        }
+        if !journal.path.is_empty() {
+            try { SettingsStore.remember(session.target,prompt,session.prefs)? } catch { ProviderError { message } => { notice(mut ed,message)? } }
+        }
+        if ed.ui.enabled { notice(mut ed,"Session settings saved.")? }
+    } else if prompt == "/inspect" {
+        if ed.ui.enabled { ed.snapshot = inspection(session); ed.panel = Panel { kind: "inspect" } }
+        else { inspect_session(session)? }
+    }
+    else { return false }
+    true
+}
+fn run_prompt(mut session: Session, journal: Journal, mut stream: RunStream, move prompt: ChatMessage, policy: Policy)
+    needs { Ai, ToolHost, CodeMode, RunEvents, SessionStore, TerminalReports, std.sys.Stdio } fails { ProviderError, std.sys.IoError } {
+    stream.q.cancel = ""
+    let prior = context_size(session.history)
+    let limits = session.limits
+    if prior > 0 && !journal.path.ends_with(".bloodlog") && limits.percent > 0 && prior*100 >= limits.bytes*limits.percent {
+        if stream.rpc { std.sys.Stdio.write_out("{\"event\":\"compaction_started\"}\n")? }
+        if stream.q.keyboard { TerminalReports.status(.Compacting); stream.q.ed.ui.activity = "Compacting context" }
+        let reduced = compact_context(mut session,mut stream,journal)?
+        if stream.q.keyboard { TerminalReports.status(.Thinking); stream.q.ed.ui.activity = "Thinking" }
+        if reduced && stream.rpc { std.sys.Stdio.write_out("{\"event\":\"compacted\",\"before\":$prior,\"after\":${context_size(session.history)}}\n")? }
+        if !stream.q.cancel.is_empty() { return }
+        if !reduced && prior >= limits.bytes { fail ProviderError { message: "Context full; compaction failed" } }
+    }
+    let before = session.history.len()
+    let prior_audit = session.audit.len()
+    let previous = session.skills.loaded.clone()
+    session.skills.changed.clear()
+    let problem = try {
+        turn(mut session,mut stream,move prompt,policy)?
+        ""
+    } catch { ProviderError { message } => message.clone() }
+    if session.audit.len() > prior_audit && journal.path.ends_with(".jsonl") {
+        SessionStore.append(journal,.Audit { rows: session.audit.slice(prior_audit,session.audit.len()) })?
+    }
+    if !stream.q.cancel.is_empty() || !problem.is_empty() {
+        session.skills.loaded = previous
+        session.history.truncate(before)
+        if !problem.is_empty() { fail ProviderError { message: problem } }
+        return
+    }
+    let rows = session.history.slice(before,session.history.len())
+    if stream.q.keyboard {
+        if !stream.q.ed.ui.enabled { for row in rows { remember_row(mut stream.q.ed,row,false) } }
+        if !stream.q.pics.is_empty() { stream.q.ed.ui.graphics = false }
+        transfer_gallery(mut stream.q.ed.pics,mut stream.q.pics)
+    }
+    SessionStore.append(journal,.Messages { rows, skills: session.skills.clone() })?
+}
+fn close_stream(move stream: RunStream, dir: str) needs { std.os.Libc } {
+    match move stream { RunStream { listener, .. } => control_close(move listener,dir) }
+}
+fn chat(mut session: Session, mut journal: Journal, id: str, opt: Options)
+    needs { Ai, ModelPicker, ToolHost, CodeMode, McpSettings, McpAuth, Mcp, SecretMenu, Clipboard, SkillFiles, RunEvents, SessionStore, SessionBrowser, SettingsStore, TerminalReports, std.sys.Random, std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, ProviderError, std.os.Errno } {
+    let interactive = opt.prompt.is_empty() && !opt.rpc
+    let tty = interactive && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    session.prefs.yolo = opt.yolo || (tty && session.prefs.yolo && SettingsStore.approved_default())
+    let provider = session.target.backend.provider.clone()
+    let label = if provider == "ollama" { "Ollama" } else if provider == "codex" { "ChatGPT plan" } else { "Claude" }
+    let ed = editor()
+    defer ModelPicker.reset()
+    if tty { for row in session.history { remember_row(mut ed,row,true) } }
+    let pending = ""
+    let dir = "/tmp/habibi-${std.Uuid.v4()?.text()}"
+    let socket = std.json.encode("$dir/control.sock")
+    let stream = RunStream { session: id.clone(), socket: socket.clone(), rpc: opt.rpc, listener: control_open(dir,tty || opt.rpc || !interactive)?, q: new_queue(), paint: painter(tty) }
+    errdefer { close_stream(move stream,dir) }
+    stream.q.keyboard = tty
+    if opt.rpc { ready(id,opt.yolo,socket,if journal.path.is_empty() { "null" } else { std.json.encode(journal.path) })? }
+    else if !interactive { std.sys.Stdio.eprintln("Control socket: $dir/control.sock") }
+    let fullscreen = enter_screen(mut ed,tty)?
+    defer { if tty { restore_display("\x1b[?2004l") }; exit_screen(fullscreen) }
+    if fullscreen {
+        remember(mut ed,"Habibi","Workspace: ${workspace()?}\nSession: ${journal.path}\nShell commands are not sandboxed. /settings controls tool permissions; /models lists model choices.\nControl socket: $dir/control.sock")
+        if provider == "ollama" { remember(mut ed,"Ollama","${session.target.backend.url} (no login required). Use an installed tool-capable model.") }
+        if provider == "codex" { remember(mut ed,"ChatGPT","Using ChatGPT plan · Manage usage: https://chatgpt.com/settings/usage") }
+        if session.prefs.yolo { remember(mut ed,"YOLO","ALL tools auto-approved. Disable in /settings.") }
+    }
+    if tty { TerminalReports.attach(journal); TerminalReports.status(.Idle) }
+    if interactive && !fullscreen { banner("$label · ${session.target.model} · unsandboxed tools · Esc stop · Enter steer",tty)? }
+    let first = opt.prompt.clone()
+    let previews: Vec<SessionPreview> = []
+    loop {
+        if ed.changes.is_some() {
+            let change = std.mem.replace(mut ed.changes,.None)
+            if change is .Some(form) {
+                let result = try { apply_dialog(mut session,journal,form)? } catch { ProviderError { message } => message.clone() }
+                notice(mut ed,result)?
+            }
+        }
+        let delayed = tty && !stream.q.local_commands.is_empty()
+        let queued = !delayed && !stream.q.follow.is_empty()
+        let prompt = if delayed { next_command(mut stream.q) } else if queued { next_follow_up(mut stream.q) } else if interactive {
+            if tty { configure_editor(mut ed,session,opt) }
+            compose(mut ed,tty,mut pending,.Some(stream))?
+        } else if !first.is_empty() { std.mem.take(mut first) }
+        else if opt.rpc { rpc_next(mut stream.q,id,stream.listener,socket)? }
+        else { break }
+        let local = delayed || (interactive && !ed.remote && !queued)
+        if local && (prompt == "/quit" || prompt == "/exit") { break }
+        if local && prompt == "/apply" { continue }
+        if local && fullscreen && prompt == "/panel-action" {
+            let intent = std.mem.take(mut ed.panel.intent)
+            if ed.panel.kind == "mcp" {
+                try {
+                    if intent == "save" {
+                        McpSettings.save(ed.panel.manager.original,ed.panel.manager.draft)?
+                        ed.panel = Panel {}
+                        Mcp.reset()
+                        notice(mut ed,"MCP configuration saved. Enabled servers connect on the next prompt.")?
+                    } else if intent == "login" || intent == "logout" {
+                        let name = ed.panel.manager.servers[ed.panel.selected].name.clone()
+                        if ed.panel.manager.original != McpSettings.draft()? { fail ProviderError { message: "MCP configuration changed on disk. Reopen /mcp." } }
+                        std.sys.Stdio.write_out("\x1b[2J\x1b[H\x1b[?2004l")?
+                        McpAuth.manage(["mcp",intent,name])?
+                        Mcp.reset()
+                        ed.panel.error = "MCP credentials updated."
+                    }
+                } catch { ProviderError { message } => { ed.panel.error = message.clone() }, _ => ? }
+            } else if ed.panel.kind == "secret" && !intent.is_empty() {
+                ed.panel.error = SecretMenu.local(intent,true)
+                ed.panel.entries = secret_entries(SecretMenu.names())
+                if ed.panel.selected >= ed.panel.entries.len() && ed.panel.selected > 0 { ed.panel.selected -= 1 }
+            } else if ed.panel.kind == "preview" && intent == "copy" { copy_preview(mut ed) }
+            continue
+        }
+        if prompt.trim().is_empty() { if interactive { continue }; break }
+        if prompt.trim().starts_with("/secret") {
+            if fullscreen && local && (prompt == "/secret" || prompt == "/secret list") {
+                ed.panel = Panel { kind: "secret", entries: secret_entries(SecretMenu.names()) }
+                continue
+            }
+            let status = SecretMenu.local(prompt.trim(),tty && local)
+            if opt.rpc { rpc_delta(status)?; rpc_end("")? }
+            else { notice(mut ed,status)? }
+            continue
+        }
+        if local && (prompt == "/resume" || prompt.starts_with("/resume ")) {
+            let query = prompt[7..prompt.len()].trim()
+            let index = std.num.parse_u64(query) ?? 0u64
+            if index > 0 && index <= previews.len() {
+                try {
+                    switch_session(mut session,mut journal,mut stream,mut ed,previews[index-1].path)?
+                    ModelPicker.reset()
+                    restrict_tools(mut session,opt)
+                    session.prefs.yolo = opt.yolo || (tty && session.prefs.yolo && SettingsStore.approved_default())
+                    Mcp.reset()
+                    if tty {
+                        let replacement = "/tmp/habibi-${std.Uuid.v4()?.text()}"
+                        let listener = control_open(replacement,true)?
+                        control_close(std.mem.replace(mut stream.listener,move listener),dir)
+                        dir = replacement
+                        stream.socket = std.json.encode("$dir/control.sock")
+                        TerminalReports.attach(journal)
+                    }
+                    previews.clear()
+                    notice(mut ed,"Resumed ${visible(journal.path)}")?
+                } catch { ProviderError { message } => { notice(mut ed,message)? }, _ => ? }
+            } else {
+                previews = SessionBrowser.recent(journal.path,query)?
+                if fullscreen && query.is_empty() {
+                    ed.panel = Panel { kind: "resume" }
+                    for item in previews { ed.panel.entries.push(PanelEntry { label: item.label.clone(), body: item.excerpt.clone() }) }
+                    continue
+                }
+                for i in 0..previews.len() { notice(mut ed,"${i+1}. ${previews[i].label}")? }
+                notice(mut ed,if previews.is_empty() { "No matching sessions." } else { "Use /resume NUMBER to switch to a trusted session." })?
+            }
+            continue
+        }
+        if local && ((prompt == "/settings mcp on" && !opt.mcp) || (prompt == "/settings codemode on" && !opt.code)) {
+            notice(mut ed,"Disabled for this process on the command line.")?
+            continue
+        }
+        if fullscreen && local && prompt == "/inspect" && session.catalog.is_empty() {
+            // Inspect built-ins without starting any configured server.
+            let access = tool_access(session)
+            access.mcp = false
+            session.catalog = ToolHost.catalog(access,mut stream)?
+        }
+        if local && local_command(mut session,journal,mut stream,mut ed,prompt)? {
+            if stream.q.cancel == "shutdown" { break }
+            continue
+        }
+        if delayed { continue }
+        let message: ChatMessage = if local && prompt.starts_with("/send ") {
+            let image = image_input(prompt[6..prompt.len()].trim(),false)
+            if image.is_empty() { notice(mut ed,"Cannot load image (4 MiB max after conversion).")?; continue }
+            .User { text: "Describe this image.", images: [image] }
+        } else if fullscreen && local && prompt.starts_with("/") {
+            notice(mut ed,"Unknown command. See /help.")?
+            continue
+        } else if local && prompt.starts_with("/skill:") {
+            let parts = prompt[7..prompt.len()].clone().split(" ")
+            let name = parts[0].clone()
+            let found = false
+            for skill in session.skills.catalog { if skill.name == name { found = true } }
+            if !found { std.sys.Stdio.write_out("Unknown skill. See /skills.\n")?; continue }
+            user_message("Use load_skill to load $name. ${prompt[7+name.len()..prompt.len()].trim()}")
+        } else { user_message(prompt) }
+        if opt.rpc { std.sys.Stdio.write_out("{\"event\":\"run_started\"}\n")? }
+        if tty {
+            TerminalReports.status(.Thinking)
+            configure_editor(mut ed,session,opt)
+            ed.ui.activity = "Thinking"
+            ed.ui.scroll = 0
+            if fullscreen { remember_row(mut ed,message,false) }
+            stream.q.ed = std.mem.replace(mut ed,editor())
+        }
+        let policy: Policy = if session.prefs.yolo { .AutoApprove } else if opt.rpc || tty { .Ask } else { .Deny }
+        let problem = try { run_prompt(mut session,journal,mut stream,move message,policy)?; "" } catch {
+            ProviderError { message } => message.clone(), _ => ?
+        }
+        if tty {
+            ed = std.mem.replace(mut stream.q.ed,editor())
+            ed.ui.queued = ""
+            TerminalReports.status(if !stream.q.cancel.is_empty() { .Idle } else if problem.is_empty() { .Done } else { .Error })
+        }
+        if !stream.q.cancel.is_empty() || !problem.is_empty() {
+            stream.q.pics.clear()
+            stream.q.follow.clear()
+            stream.q.steer.clear()
+        }
+        if !stream.q.cancel.is_empty() {
+            if opt.rpc { std.sys.Stdio.write_out("{\"event\":\"run_finished\",\"cancelled\":true,\"error\":\"Cancelled\"}\n{\"event\":\"idle\",\"cancelled\":true,\"error\":\"Cancelled\",\"queued\":0}\n")? }
+            else { notice(mut ed,"\nStopped. Turn discarded; tool changes remain.")? }
+            if stream.q.cancel == "shutdown" { break }
+        } else if opt.rpc { rpc_end(problem,stream.q.follow.len())? }
+        else {
+            if !fullscreen || !problem.is_empty() { notice(mut ed,problem)? }
+            if !interactive && !problem.is_empty() { fail ProviderError { message: "Run failed" } }
+        }
+    }
+    if tty { TerminalReports.clear() }
+    close_stream(move stream,dir)
+}

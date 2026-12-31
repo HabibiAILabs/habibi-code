@@ -1,0 +1,105 @@
+namespace habibi_blood
+
+struct ShellRequest {
+    command: str
+    env: Option<Vec<str>> = .None
+    timeout: u64 = 120
+    private_output: bool = false
+}
+struct ShellOutput { status: std.sys.Exit, stdout: Capture, stderr: Capture }
+service Shell {
+    fn run(requests: Vec<ShellRequest>, mut stream: RunStream) -> Vec<ShellOutput> fails { ProviderError };
+}
+layer LocalShell: Shell needs { RunEvents, std.sys.Process, std.sys.Clock } {
+    fn run(requests: Vec<ShellRequest>, mut stream: RunStream) -> Vec<ShellOutput> fails { ProviderError } {
+        try { run_shells(requests,mut stream)? } catch {
+            std.sys.IoError { .. } => { fail ProviderError { message: "Shell I/O failure" } },
+            _ => ?
+        }
+    }
+}
+fn bash_result(out: ShellOutput) -> ToolResult {
+    let status = match out.status { .Code(code) => "exit status: $code", .Signal(number) => "signal: $number", .Unknown => "unknown" }
+    ToolResult { output: "exit: $status\nstdout:\n${captured(out.stdout)}\nstderr:\n${captured(out.stderr)}", failed: out.status != .Code(0) }
+}
+
+struct Capture { bytes: std.bytes.Bytes, eof: bool, truncated: bool }
+fn capture_stream() -> Capture { Capture { bytes: std.bytes.Bytes.new(), eof: false, truncated: false } }
+fn captured(stream: Capture) -> str {
+    let text = std.text.from_utf8_lossy(stream.bytes.view_of())
+    if stream.truncated { "$text\n[output truncated]" } else { text }
+}
+fn drain_stream(mut child: std.sys.IoChild, mut stream: Capture, stderr: bool, mut chunk: std.bytes.Bytes, limit: u64) fails { std.sys.IoError } {
+    if stream.eof { return }
+    chunk.clear()
+    let n = try {
+        if stderr { child.read_stderr_within(mut chunk,5000000)? }
+        else { child.read_stdout_within(mut chunk,5000000)? }
+    } catch { std.sys.IoError { kind: .TimedOut, .. } => { return }, _ => ? }
+    if n == 0 { stream.eof = true; return }
+    for byte in chunk.view_of() {
+        if stream.bytes.len() >= limit { stream.truncated = true; break }
+        stream.bytes.push_byte(byte)
+    }
+}
+fn launch(request: ShellRequest) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(if request.private_output { "/bin/sh" } else { "/bin/bash" })
+    cmd.env = request.env.clone()
+    std.sys.arg(mut cmd,"-c")
+    std.sys.arg(mut cmd,request.command)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    std.sys.spawn_io(cmd,opts)?
+}
+fn close_shells(move children: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+    Vec.drain_with(move children) { move child => child.abort() }
+}
+fn update_shell(mut child: std.sys.IoChild, mut result: ShellOutput, request: ShellRequest, mut chunk: std.bytes.Bytes)
+    -> bool fails { std.sys.IoError, ProviderError } {
+    let limit: u64 = if request.private_output { 1048576 } else { 65536 }
+    drain_stream(mut child,mut result.stdout,false,mut chunk,limit)?
+    drain_stream(mut child,mut result.stderr,true,mut chunk,limit)?
+    if request.private_output && (result.stdout.truncated || result.stderr.truncated || result.stdout.bytes.len()+result.stderr.bytes.len() > limit) {
+        fail ProviderError { message: "Output limit exceeded" }
+    }
+    if result.stdout.eof && result.stderr.eof && child.wait_within(5000000)? is .Some(exit) {
+        result.status = exit
+        return true
+    }
+    false
+}
+// A single control loop owns the whole group. Any cancellation, timeout or I/O
+// failure runs the same cleanup for every process, including partial launches.
+fn run_shells(requests: Vec<ShellRequest>, mut stream: RunStream) -> Vec<ShellOutput>
+    needs { RunEvents, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, ProviderError } {
+    if requests.is_empty() || requests.len() > 8 { fail ProviderError { message: "Invalid shell group size" } }
+    RunEvents.begin(mut stream)
+    defer RunEvents.end(mut stream)
+    let children = Vec.new_linear<std.sys.IoChild>()
+    defer close_shells(move children)
+    let outputs: Vec<ShellOutput> = []
+    let done: Vec<bool> = []
+    let chunk = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    for request in requests {
+        if request.command.is_empty() { fail ProviderError { message: "Missing argument" } }
+        children.push_linear(launch(request)?)
+        outputs.push(ShellOutput { stdout: capture_stream(), stderr: capture_stream(), status: .Unknown })
+        done.push(false)
+    }
+    let active = requests.len()
+    while active > 0 {
+        for i in 0..requests.len() {
+            if done[i] { continue }
+            RunEvents.poll(mut stream,false)?
+            if stream.cancelled() { fail ProviderError { message: "Cancelled" } }
+            let timeout = requests[i].timeout
+            if std.sys.Clock.now()-start >= timeout*1000000000 { fail ProviderError { message: "Command timed out after $timeout seconds" } }
+            if update_shell(mut children[i],mut outputs[i],requests[i],mut chunk)? {
+                done[i] = true
+                active -= 1
+            }
+        }
+    }
+    outputs
+}

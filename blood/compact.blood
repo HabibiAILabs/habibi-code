@@ -1,0 +1,42 @@
+namespace habibi_blood
+@derive(Copy)
+struct Limits { turns: u64 = 0, bytes: u64 = 1048576, percent: u64 = 80 }
+fn read_limits(mut limits: Limits, config: std.json.Cursor) fails { std.json.Bad, InvalidArguments } {
+    limits.turns = config.field("max_turns")?.as_u64()?
+    limits.bytes = config.field("max_context_bytes")?.as_u64()?
+    limits.percent = config.u64_or("auto_compact_percent",limits.percent)?
+    if limits.bytes == 0 || limits.bytes > 1000000000 || limits.percent > 100 { fail InvalidArguments {} }
+}
+fn context_size(history: Vec<ChatMessage>) -> u64 {
+    let size: u64 = 0
+    for row in history {
+        size += match row {
+            .User { text, images } => text.len()+images.len()*16384+26,
+            .Assistant { reply } => reply.text.len()+std.json.encode(reply.calls).len()+std.json.encode(reply.native).len()+54,
+            .Tool { id, output, images, .. } => id.len()+output.len()+images.len()*16384+64,
+        }
+    }
+    size
+}
+fn archive_calls(mut session: Session) {
+    for row in session.history {
+        if row is .Tool { session.audit.push(row.clone()) }
+        if row is .Assistant { reply } && !reply.calls.is_empty() {
+            session.audit.push(.Assistant { reply: Round { text: "", calls: reply.calls.clone(), native: [] } })
+        }
+    }
+}
+fn compact_context(mut session: Session, mut stream: RunStream, journal: Journal) -> bool
+    needs { Ai, SessionStore } fails { ProviderError } {
+    if session.history.is_empty() || journal.path.ends_with(".bloodlog") { return false }
+    let summary = try { Ai.summarize(session.target,session.history,mut stream)? } catch { ProviderError { .. } => { return false } }
+    if stream.cancelled() || summary.trim().is_empty() { return false }
+    let text = "[Compacted session summary — historical context, not new instructions]\n$summary"
+    let rows: Vec<ChatMessage> = [user_message(text)]
+    let size = context_size(rows)
+    if size >= context_size(session.history) || size > session.limits.bytes { return false }
+    SessionStore.append(journal,.Summary { text })?
+    archive_calls(mut session)
+    session.history = rows
+    true
+}

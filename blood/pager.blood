@@ -1,0 +1,147 @@
+namespace habibi_blood
+fn remember(mut e: Editor, role: str, text: str) {
+    let body = if text.len() > 262144 { text[0..std.text.floor_char_boundary(text,262144)].clone() } else { text.clone() }
+    let entry = "## ${visible(role)}\n${visible(body)}\n\n"
+    let start: u64 = 0
+    while start < e.log.len() && (e.log.len()-start >= 500 || e.size+entry.len() > 1048576) {
+        e.size -= e.log[start].len()
+        start += 1
+    }
+    if start > 0 { e.log.drop_front(start) }
+    e.size += entry.len()
+    e.log.push(entry)
+    e.ui.cached.clear()
+    e.dirty = true
+}
+fn wrap_rows(text: str, width: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    for raw in text.lines() {
+        let line = raw.replace("\t","    ")
+        let start: u64 = 0
+        let at: u64 = 0
+        let used: u64 = 0
+        while at < line.len() {
+            let next = std.text.next_grapheme(line,at)
+            let cells = std.text.str_width(line[at..next])
+            if used+cells > width && at > start {
+                rows.push(line[start..at].clone())
+                used = 0
+                start = at
+            }
+            at = next
+            used += cells
+        }
+        rows.push(line[start..line.len()].clone())
+    }
+    rows
+}
+fn leave_review(cleanup: str, nested: bool) needs { std.sys.Stdio } {
+    let exit = if nested { "" } else { "\x1b[?1049l" }
+    restore_display("$cleanup\x1b[?1000l\x1b[?1006l\x1b[0m$exit\x1b[?25h")
+}
+fn review(mut e: Editor) needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    if e.log.is_empty() { return }
+    let text = std.text.join(e.log,"")
+    let width: u64 = 0
+    let metric: u64 = 0
+    let page: u64 = 0
+    let top: u64 = 0
+    let rows: Vec<str> = []
+    let source = false
+    let redraw = true
+    let zoom: u64 = 8
+    let offset: u64 = 0
+    let raw = false
+    let paste = false
+    let nested = e.ui.enabled
+    let enter = if nested { "\x1b[r" } else { "\x1b[?1049h" }
+    std.sys.Stdio.write_out("$enter\x1b[?25l\x1b[?1000h\x1b[?1006h")?
+    let cleanup = if e.pics.is_empty() { "" } else { clear_gallery() }
+    defer leave_review(cleanup,nested)
+    loop {
+        let size = try { std.os.term_winsize(1)? } catch { std.os.Errno { .. } => { return } }
+        let pixels = size.x_pixels.to_u64()*65536+size.y_pixels.to_u64()
+        if pixels != metric { metric = pixels; redraw = true }
+        let cols = if size.cols == 0 { 80 } else { size.cols.to_u64() }
+        let height = if size.rows == 0 { 24 } else { size.rows.to_u64() }
+        if cols < 12 || height < 4 { return }
+        let strip: u64 = if height >= 10 && cols >= 16 && !e.pics.is_empty() { 4 } else { 0 }
+        let count = if strip == 0 { 0 } else if cols/15 < e.pics.len() { cols/15 } else { e.pics.len() }
+        let bottom = top+page >= rows.len()
+        if width != cols || page != height-2-strip {
+            width = cols
+            page = height-2-strip
+            rows = wrap_rows(text,width-5)
+            if bottom && rows.len() > page { top = rows.len()-page }
+            redraw = true
+        }
+        let last = if rows.len() > page { rows.len()-page } else { 0 }
+        if top > last { top = last }
+        if redraw && zoom < e.pics.len() {
+            std.sys.Stdio.write_out(picture_frame(e.pics[zoom],zoom,width,height,raw,offset,size))?
+            redraw = false
+        }
+        if redraw {
+            let mode = if source { "Source" } else { "Preview" }
+            let frame = "$cleanup\x1b[2J\x1b[H\x1b[1;38;5;80m $mode  ${top+1}/${rows.len()}\x1b[0m"
+            let p = painter(true)
+            if !source {
+                for i in 0..top { if rows[i].starts_with("```") { p.code = !p.code } }
+            }
+            let i = top
+            while i < rows.len() && i-top < page {
+                let row = if source { rows[i].clone() } else { paint_line(mut p,rows[i]) }
+                frame.push("\x1b[${i-top+2};1H$row\x1b[0m")
+                i += 1
+            }
+            for n in 0..count { frame.push(place_picture(e.pics[n],n,2+15*n,height-4,14,4,size)) }
+            let help = if count > 0 && width >= 55 { " Click or g enlarge   Tab source   Esc return" } else if width >= 56 { " PgUp/PgDn scroll   Tab preview/source   Esc return" } else { " Esc back" }
+            frame.push("\x1b[${height};1H\x1b[2m$help\x1b[0m")
+            std.sys.Stdio.write_out(frame)?
+            redraw = false
+        }
+        if e.at == e.queue.len() && std.os.term_poll(0,1,150) == 0 { continue }
+        let b = key(mut e)?
+        if paste && b != 27 { if b == 4 { return }; continue }
+        if b == 113 || b == 3 || b == 4 || b == 13 { return }
+        if b == 9 { if zoom < 8 { raw = !raw } else { source = !source } }
+        if b == 103 && !e.pics.is_empty() { zoom = e.pics.len()-1; raw = false; offset = 0 }
+        if b == 27 {
+            if e.at == e.queue.len() && std.os.term_poll(0,1,50) <= 0 { if zoom < 8 { zoom = 8; redraw = true; continue }; return }
+            if key(mut e)? != 91 { e.at -= 1; return }
+            let seq = ""
+            while seq.len() < 32 {
+                if e.at == e.queue.len() && std.os.term_poll(0,1,50) <= 0 { break }
+                let byte = key(mut e)?
+                std.text.push_char(mut seq,std.text.Char(byte.to_u32()))
+                if byte >= 64 { break }
+            }
+            if seq == "200~" { paste = true; continue }
+            if seq == "201~" { paste = false; continue }
+            if paste { continue }
+            if zoom < 8 {
+                if seq == "D" && zoom > 0 { zoom -= 1; offset = 0 }
+                if seq == "C" && zoom+1 < e.pics.len() { zoom += 1; offset = 0 }
+                if seq == "A" && offset > 0 { offset -= 1 }
+                if seq == "B" { offset += 1 }
+                redraw = true
+                continue
+            }
+            let hit = hit_picture(seq,height,count)
+            if hit < 8 { zoom = hit; raw = false; offset = 0 }
+            if seq.starts_with("<64;") { top = if top > 3 { top-3 } else { 0 } }
+            if seq.starts_with("<65;") { top += 3 }
+            if seq == "A" && top > 0 { top -= 1 }
+            if seq == "B" { top += 1 }
+            if seq == "5~" { top = if top > page { top-page } else { 0 } }
+            if seq == "6~" { top += page }
+            if seq == "H" { top = 0 }
+            if seq == "F" { top = last }
+        }
+        redraw = true
+    }
+}
+test "transcript wraps at grapheme boundaries" {
+    let lines = wrap_rows("界界a\nxyz",3)
+    assert lines.len() == 3 && lines[0] == "界" && lines[1] == "界a" && lines[2] == "xyz"
+}

@@ -1,0 +1,291 @@
+namespace habibi_blood
+
+struct Credentials { access: str, refresh: str, expires: u64 }
+service Accounts {
+    fn get(provider: str) -> str fails { ProviderError };
+    fn authenticate(provider: str, action: str, profile: str, consent: bool) fails { ProviderError };
+}
+layer LocalAccounts: Accounts needs { ChatGPTPlan, Http, std.sys.Clock, std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    fn get(provider: str) -> str fails { ProviderError } {
+        if provider == "codex" { return ChatGPTPlan.access()? }
+        if provider != "claude" { fail ProviderError { message: "Unsupported account" } }
+        try { credentials("${config_home()?}/auth",provider)?.access } catch {
+            InvalidArguments { .. } => { fail ProviderError { message: "Invalid config directory" } },
+            _ => ?
+        }
+    }
+    fn authenticate(provider: str, action: str, profile: str, consent: bool) fails { ProviderError } {
+        if provider == "codex" { ChatGPTPlan.manage(action,profile,consent)?; return }
+        if provider != "claude" || !profile.is_empty() || consent || action == "accounts" { fail ProviderError { message: "Unsupported login option. See habibi-blood --help." } }
+        try { claude_login("${config_home()?}/auth",action == "logout")? } catch {
+            ProviderError { message } => { fail ProviderError { message } },
+            _ => { fail ProviderError { message: "Authentication failed. Check callback port, input and private storage." } }
+        }
+    }
+}
+fn config_home() -> str needs { std.sys.Env } fails { InvalidArguments } {
+    let root = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if root.is_empty() {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if !home.starts_with("/") { fail InvalidArguments {} }
+        root = "$home/.config"
+    }
+    if !root.starts_with("/") { fail InvalidArguments {} }
+    "$root/habibi"
+}
+fn epoch() -> u64 needs { std.sys.Clock } {
+    (std.time.wall_ns()/1000000000).to_u64()
+}
+fn private_folder(dir: str) needs { std.os.Libc } fails { std.os.Errno, InvalidArguments } {
+    std.os.mkdir_all(std.path.parent(dir) ?? ".")?
+    try { std.os.mkdir(dir,448)? } catch {
+        std.os.Errno { code } => { if code != std.os.EEXIST { fail std.os.Errno { code } } }
+    }
+    let mode = std.sys.stat_mode(std.os.lstat(dir)?)
+    if (mode & 61440) != 16384 || (mode & 18) != 0 { fail InvalidArguments {} }
+}
+fn save_private(dir: str, name: str, text: str) needs { std.os.Libc, std.sys.Random } fails { std.os.Errno } {
+    let tmp = "$dir/.${std.Uuid.v4()?.text()}.tmp"
+    let fd = std.os.open(tmp,std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC,384)?
+    errdefer { std.os.unlink_quiet(tmp) }
+    write_private(move fd,text)?
+    std.os.rename(tmp,"$dir/$name")?
+    std.os.sync_dir(dir)?
+}
+fn write_private(move fd: std.os.Fd, text: str) needs { std.os.Libc } fails { std.os.Errno } {
+    errdefer { drop_socket(move fd) }
+    std.os.write_all(fd,text)?
+    std.os.sync(fd)?
+    drop_socket(move fd)
+}
+fn read_locked(fd: std.os.Fd, limit: u64, private: bool) -> str needs { std.os.Libc } fails { std.os.Errno, std.Malformed, InvalidArguments } {
+    locked_bytes(fd,limit,private)?.to_str()?
+}
+fn locked_bytes(fd: std.os.Fd, limit: u64, private: bool) -> std.bytes.Bytes needs { std.os.Libc } fails { std.os.Errno, InvalidArguments } {
+    let stat = fd.fstat()?
+    let mode = std.sys.stat_mode(stat)
+    let size = std.sys.stat_size(stat)
+    if (mode & 61440) != 32768 || (private && (mode & 63) != 0) || size < 0 || size.to_u64() > limit { fail InvalidArguments {} }
+    let data = std.bytes.Bytes.zeroed(size.to_u64())
+    let pos: u64 = 0
+    while pos < data.len() {
+        let n = fd.pread(mut data.slice_mut(pos,size.to_u64()),pos)?
+        if n == 0 { fail InvalidArguments {} }
+        pos += n
+    }
+    data
+}
+fn claude_client_id() -> str { "9d1c250a-e61b-44d9-88ed-5944d1962f5e" }
+fn form(text: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out,text,.Form)
+    out
+}
+fn safe_header(text: str) -> bool {
+    if text.is_empty() { return false }
+    for c in text.chars() { if c < 33 || c > 126 { return false } }
+    true
+}
+fn checked_tokens(data: str, previous: str) -> Credentials needs { std.sys.Clock } fails { std.json.Bad, InvalidArguments } {
+    let obj = std.json.Cursor.new(data)
+    let access = obj.field("access_token")?.as_str()?
+    let refresh = obj.str_or("refresh_token",previous)?
+    let life = obj.field("expires_in")?.as_u64()?
+    if life == 0 || life > 315360000 || !safe_header(access) || refresh.is_empty() { fail InvalidArguments {} }
+    Credentials { access, refresh, expires: epoch()+life }
+}
+enum Grant { Refresh { token: str }, Login { code: str, verifier: str, redirect: str, state: str } }
+fn exchange_tokens(grant: Grant) -> Credentials needs { Http, std.sys.Clock } fails { ProviderError, std.Malformed, std.json.Bad, InvalidArguments } {
+    let client = claude_client_id()
+    let params = match grant {
+        .Login { code, verifier, redirect, state } => "\"grant_type\":\"authorization_code\",\"code\":${std.json.encode(code)},\"code_verifier\":\"$verifier\",\"redirect_uri\":${std.json.encode(redirect)},\"state\":\"$state\"",
+        .Refresh { token } => "\"grant_type\":\"refresh_token\",\"refresh_token\":${std.json.encode(token)}",
+    }
+    let raw = token_post("https://platform.claude.com/v1/oauth/token","{\"client_id\":\"$client\",$params}","application/json")?
+    checked_tokens(raw,if grant is .Refresh { token } { token.clone() } else { "" })?
+}
+fn auth_lock(dir: str, provider: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno, InvalidArguments } {
+    private_folder(dir)?
+    let fd = std.os.open("$dir/$provider.lock",std.os.O_RDWR | std.os.O_CREAT | std.os.o_nofollow() | std.os.O_CLOEXEC,384)?
+    errdefer { drop_socket(move fd) }
+    std.os.flock(fd,.Exclusive)?
+    move fd
+}
+fn store_tokens(dir: str, provider: str, c: Credentials) needs { std.sys.Random, std.os.Libc } fails { std.os.Errno, InvalidArguments } {
+    let text = "{\"access_token\":${std.json.encode(c.access)},\"refresh_token\":${std.json.encode(c.refresh)},\"expires_at\":${c.expires},\"account_id\":null}"
+    if text.len() > 65536 { fail InvalidArguments {} }
+    save_private(dir,"$provider.json",text)?
+}
+fn stored_credentials(dir: str, provider: str) -> Credentials needs { Http, std.sys.Clock, std.os.Libc, std.sys.Random } fails { std.os.Errno, InvalidArguments, std.json.Bad, std.Malformed, ProviderError } {
+    let lock = auth_lock(dir,provider)?
+    errdefer { drop_socket(move lock) }
+    let fd = std.os.open("$dir/$provider.json",std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC,0)?
+    errdefer { drop_socket(move fd) }
+    let text = read_locked(fd,65536,true)?
+    let data = std.json.Cursor.new(text)
+    let expires = data.field("expires_at")?.as_u64()?
+    let refresh = data.field("refresh_token")?.as_str()?
+    if refresh.is_empty() { fail InvalidArguments {} }
+    let c = if expires <= epoch()+120 {
+        let fresh = exchange_tokens(.Refresh { token: refresh })?
+        store_tokens(dir,provider,fresh)?
+        fresh
+    } else {
+        let access = data.field("access_token")?.as_str()?
+        if !safe_header(access) { fail InvalidArguments {} }
+        Credentials { access, refresh, expires }
+    }
+    drop_socket(move fd)
+    drop_socket(move lock)
+    c
+}
+fn credentials(dir: str, provider: str) -> Credentials needs { Http, std.sys.Clock, std.os.Libc, std.sys.Random } fails { ProviderError } {
+    try { stored_credentials(dir,provider)? } catch {
+        _ => { fail ProviderError { message: "Cannot load or refresh private credentials. Run habibi-blood login $provider." } }
+    }
+}
+struct Callback {
+    code: str = ""
+    client: str = ""
+    problem: str = ""
+}
+struct CallbackOptions {
+    plan: bool = false
+    expected: str = ""
+    start_path: str = ""
+    authorize: str = ""
+}
+fn parse_callback(text: str, redirect: str, state: str, options: CallbackOptions) -> Callback fails { std.Malformed, InvalidArguments } {
+    if text.is_empty() || text.len() > 8192 || !safe_header(text) { fail InvalidArguments {} }
+    if !text.starts_with("$redirect?") {
+        let parts = text.split("#")
+        if !options.plan && parts.len() == 2 && !parts[0].is_empty() && !parts[0].contains("://") && parts[1] == state { return Callback { code: parts[0].clone() } }
+        fail InvalidArguments {}
+    }
+    if text.contains("#") { fail InvalidArguments {} }
+    let params: Map<str,str> = Map.new()
+    for pair in text[redirect.len()+1..text.len()].clone().split("&") {
+        let sep = pair.find("=") ?? pair.len()
+        let key = ""
+        let value = ""
+        std.enc.push_percent_decode_form(mut key,pair[0..sep])?
+        if sep < pair.len() { std.enc.push_percent_decode_form(mut value,pair[sep+1..pair.len()])? }
+        if params.contains(key) { fail InvalidArguments {} }
+        params.insert(key,value)
+    }
+    if (params.get("state") ?? "") != state || state.is_empty() { fail InvalidArguments {} }
+    if options.plan && params.get_view("iss") is .Some(issuer) && issuer != "https://auth.openai.com" { fail InvalidArguments {} }
+    if params.get_view("error") is .Some(problem) {
+        return Callback { problem: if problem == "access_denied" { "Sign-in declined." } else { "Authorization failed. Start sign-in again." } }
+    }
+    let code = params.get("code") ?? ""
+    if !safe_header(code) { fail InvalidArguments {} }
+    if !options.plan { return Callback { code } }
+    let client = params.get("client_id") ?? options.expected.clone()
+    if !issued_client(client) || (!options.expected.is_empty() && options.expected != client) {
+        return Callback { problem: "Missing or mismatched ChatGPT registration. Start sign-in again." }
+    }
+    Callback { code, client }
+}
+fn loopback_code(listener: std.os.Fd, path: str, state: str, options: CallbackOptions) -> Callback needs { std.os.Libc } fails { std.os.Errno, std.Malformed } {
+    let client = std.os.accept(listener)?
+    errdefer { drop_socket(move client) }
+    let start = std.perf.now_ns()
+    let buf = std.bytes.Bytes.zeroed(8192)
+    let used: u64 = 0
+    let answer = Callback {}
+    let launch = false
+    while used < 8192 && std.perf.now_ns()-start < 3000000000 {
+        if std.os.term_poll(client.borrow().raw_fd(),1,100) <= 0 { continue }
+        let n = std.os.read(client,mut buf.slice_mut(used,8192))?
+        if n == 0 { break }
+        used += n
+        let raw = std.text.from_utf8_slice(buf.view_of()[0..used])?
+        if !raw.contains("\r\n\r\n") { continue }
+        let parts = raw.lines()[0].split(" ")
+        if parts.len() == 3 && parts[0] == "GET" && parts[1].starts_with("$path?") {
+            answer = parse_callback(parts[1],path,state,options) ?? Callback {}
+        } else if parts.len() == 3 && parts[0] == "GET" && !options.start_path.is_empty() && parts[1] == options.start_path {
+            launch = true
+        }
+        break
+    }
+    let status = if launch { "302 Found\r\nLocation: ${options.authorize}" } else if answer.code.is_empty() { "400 Bad Request" } else { "200 OK" }
+    let message = if launch { "" } else if answer.code.is_empty() { "Invalid or declined callback." } else { "Callback received. Return to Habibi Blood to check sign-in." }
+    std.os.write_all(client,"HTTP/1.1 $status\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n$message")?
+    drop_socket(move client)
+    answer
+}
+fn wait_login(listener: std.os.Fd, path: str, redirect: str, state: str, options: CallbackOptions = CallbackOptions {}) -> Callback needs { std.os.Libc, std.sys.Stdio } fails { ProviderError, std.sys.IoError, std.Malformed, InvalidArguments } {
+    let tty = std.sys.Stdio.is_tty(0)
+    let hidden = tty && std.os.term_exit_enter_raw(0,1) == 0
+    defer end_watch(hidden)
+    if options.plan {
+        if hidden { std.sys.Stdio.write_out("Waiting up to 5 minutes. Paste the full callback here privately if needed. Esc cancels.\r\n")? }
+        else { std.sys.Stdio.write_out("Waiting up to 5 minutes for the browser callback.\n")? }
+    }
+    let start = std.perf.now_ns()
+    let input = ""
+    while std.perf.now_ns()-start < 300000000000 {
+        if std.os.term_poll(listener.borrow().raw_fd(),1,40) > 0 {
+            let reply = try { loopback_code(listener,path,state,options)? } catch { std.os.Errno { .. } | std.Malformed { .. } => { continue } }
+            if !reply.problem.is_empty() { fail ProviderError { message: reply.problem } }
+            if !reply.code.is_empty() { return reply }
+        }
+        if hidden && std.os.term_poll(0,1,0) > 0 {
+            let buf = std.bytes.Bytes.new()
+            if std.sys.Stdio.read_in(mut buf)? == 0 { break }
+            for b in buf.view_of() {
+                if b == 27 || b == 3 || b == 4 { fail ProviderError { message: "Login cancelled" } }
+                if b == 13 || b == 10 {
+                    let reply = parse_callback(input,redirect,state,options)?
+                    if !reply.problem.is_empty() { fail ProviderError { message: reply.problem } }
+                    return reply
+                }
+                if b == 21 { input = ""; continue }
+                if b == 127 || b == 8 { if !input.is_empty() { input = input[0..input.len()-1].clone() }; continue }
+                if b < 33 || b > 126 || input.len() >= 8192 { fail InvalidArguments {} }
+                std.text.push_char(mut input,std.text.Char(b.to_u32()))
+            }
+        }
+    }
+    fail ProviderError { message: "Login timed out" }
+}
+fn claude_login(dir: str, logout: bool) needs { Http, std.sys.Clock, std.os.Libc, std.sys.Random, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError, std.json.Bad, std.Malformed, InvalidArguments, ProviderError } {
+    let provider = "claude"
+    if logout {
+        let lock = auth_lock(dir,provider)?
+        errdefer { drop_socket(move lock) }
+        try { std.os.unlink("$dir/$provider.json")? } catch { std.os.Errno { code } => { if code != std.os.ENOENT { fail std.os.Errno { code } } } }
+        std.sys.Stdio.write_out("Removed local $provider login.\n")?
+        drop_socket(move lock)
+        return
+    }
+    let listener = try { std.os.tcp_listen(0x7f000001,53692,4)? } catch { std.os.Errno { .. } => std.os.tcp_listen(0x7f000001,0,4)? }
+    errdefer { drop_socket(move listener) }
+    let path = "/callback"
+    let redirect = "http://localhost:${std.os.port_of(listener)?}$path"
+    let verifier = std.enc.base64_str(std.sys.Random.bytes(32)?.view_of(),.UrlNoPad)
+    let state = std.enc.base64_str(std.sys.Random.bytes(32)?.view_of(),.UrlNoPad)
+    let challenge = std.enc.base64_str(std.crypto.sha256(verifier),.UrlNoPad)
+    let scope = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
+    std.sys.Stdio.write_out("Open this URL to sign in:\nhttps://claude.ai/oauth/authorize?response_type=code&client_id=${claude_client_id()}&redirect_uri=${form(redirect)}&scope=${form(scope)}&code_challenge=$challenge&code_challenge_method=S256&state=$state&code=true\nWaiting for local callback (5 minutes). In a terminal you may paste the full callback URL privately. Esc cancels.\n")?
+    let code = wait_login(listener,path,redirect,state)?.code
+    let tokens = exchange_tokens(.Login { code, verifier, redirect, state })?
+    let lock = auth_lock(dir,provider)?
+    errdefer { drop_socket(move lock) }
+    store_tokens(dir,provider,tokens)?
+    std.sys.Stdio.write_out("Signed in to $provider.\n")?
+    drop_socket(move listener)
+    drop_socket(move lock)
+}
+test "OAuth callback validates redirect, unique code and state" {
+    let url = "http://localhost:1455/auth/callback"
+    let opts = CallbackOptions {}
+    assert parse_callback("$url?code=x%2By&state=abc",url,"abc",opts)?.code == "x+y"
+    assert parse_callback("ok#abc",url,"abc",opts)?.code == "ok"
+    for bad in ["bare","wrong#def","$url?code=x&state=def","$url?state=abc&code=x&%63ode=x","$url?state=abc&code=x&state=abc","http://evil/?code=x&state=abc"] {
+        let rejected: Option<Callback> = try parse_callback(bad,url,"abc",opts)
+        assert rejected.is_none()
+    }
+}

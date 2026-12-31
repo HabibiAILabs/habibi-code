@@ -1,0 +1,12 @@
+.blood/
+.deps/
+__pycache__/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/habibi_blood
+/habibi-blood

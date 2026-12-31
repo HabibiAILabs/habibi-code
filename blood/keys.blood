@@ -1,0 +1,123 @@
+namespace habibi_blood
+
+// Keep pasted text separate from key events, especially in an approval dialog.
+struct Stroke { code: str, text: str = "" }
+fn stroke(code: str) -> Stroke { Stroke { code: code.clone() } }
+fn plain_key(b: u8) -> str {
+    match b {
+        1 => "home", 2 => "left", 3 => "interrupt", 4 => "ctrl-d",
+        5 => "end", 6 => "right", 7 => "follow", 8 => "backspace",
+        9 => "tab", 10 => "newline", 11 => "kill", 13 => "enter",
+        14 => "ctrl-n", 15 => "newline", 16 => "ctrl-p", 20 => "steer",
+        21 => "clear", 23 => "erase-word", 25 => "allow", 27 => "esc",
+        127 => "backspace", _ => "ignore",
+    }
+}
+fn modified_key(n: u64, mods: u64) -> str {
+    let ctrl = mods == 5 || mods == 6
+    let alt = mods == 3 || mods == 4
+    if n == 13 { return if ctrl { "newline" } else if alt { "alt-enter" } else { "enter" } }
+    if n == 27 { return "esc" }
+    if n == 9 { return if mods == 2 { "backtab" } else { "tab" } }
+    if n == 127 || n == 8 { return if ctrl || alt { "erase-word" } else { "backspace" } }
+    if n == 57365 { return "f2" }
+    if n == 57366 { return "f3" }
+    if n == 57367 { return "f4" }
+    if alt && n == 98 { return "word-left" }
+    if alt && n == 102 { return "word-right" }
+    if alt && n == 100 { return "delete-word" }
+    if ctrl && n >= 97 && n <= 122 { return plain_key((n-96).to_u8()) }
+    "ignore"
+}
+fn sequence(seq: str) -> Stroke {
+    if seq.starts_with("<64;") { return stroke("wheel-up") }
+    if seq.starts_with("<65;") { return stroke("wheel-down") }
+    if seq.starts_with("<0;") && seq.ends_with("M") { return Stroke { code: "click", text: seq.clone() } }
+    if seq.ends_with("u") || (seq.starts_with("27;") && seq.ends_with("~")) {
+        let parts = seq[0..seq.len()-1].clone().split(";")
+        let index: u64 = if seq.ends_with("~") { 2 } else { 0 }
+        if parts.len() <= index { return stroke("ignore") }
+        let n = std.num.parse_u64(parts[index].split(":")[0]) ?? 0
+        let mods = if parts.len() > 1 { std.num.parse_u64(parts[1].split(":")[0]) ?? 1u64 } else { 1u64 }
+        return stroke(modified_key(n,mods))
+    }
+    stroke(match seq {
+        "A" => "up", "B" => "down", "C" => "right", "D" => "left",
+        "H" | "1~" | "7~" => "home", "F" | "4~" | "8~" => "end",
+        "3~" => "delete", "Z" => "backtab", "5~" => "page-up", "6~" => "page-down",
+        "Q" | "12~" | "1;1Q" => "f2", "R" | "13~" => "f3", "S" | "14~" => "f4",
+        "1;3D" | "1;5D" => "word-left", "1;3C" | "1;5C" => "word-right",
+        "3;3~" | "3;5~" => "delete-word", "200~" => "begin-paste",
+        _ => "ignore",
+    })
+}
+fn key_ready(e: Editor, ms: i32) -> bool needs { std.os.Libc } {
+    e.at < e.queue.len() || std.os.term_poll(0,1,ms) > 0
+}
+fn key(mut e: Editor) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if e.at == e.queue.len() {
+        e.at = 0
+        e.queue.clear()
+        if std.sys.Stdio.read_in(mut e.queue)? == 0 { return 0 }
+    }
+    let byte = e.queue.view_of()[e.at]
+    e.at += 1
+    byte
+}
+fn read_key(mut e: Editor) -> Stroke needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    if e.pasting {
+        let stop = "\x1b[201~"
+        while key_ready(e,0) {
+            let b = key(mut e)?
+            if e.queue.is_empty() { return stroke("eof") }
+            if e.pasted.len() < 65543 { e.pasted.push_byte(b) }
+            if b == stop.byte(e.matching) { e.matching += 1 }
+            else { e.matching = if b == 27 { 1 } else { 0 } }
+            if e.matching == stop.len() {
+                e.matching = 0
+                e.pasting = false
+                let bytes = std.mem.replace(mut e.pasted,std.bytes.Bytes.new())
+                if bytes.len() > 65542 { return stroke("ignore") }
+                let raw = std.text.from_utf8_lossy(bytes.view_of()[0..bytes.len()-stop.len()])
+                return Stroke { code: "paste", text: visible(raw.replace("\r\n","\n").replace("\r","\n")) }
+            }
+        }
+        return stroke("ignore")
+    }
+    let b = key(mut e)?
+    if e.queue.is_empty() { return stroke("eof") }
+    if b == 27 {
+        if !key_ready(e,40) { return stroke("esc") }
+        let alt = key(mut e)?
+        if alt != 91 && alt != 79 {
+            if alt == 27 || alt == 47 { e.at -= 1; return stroke("esc") }
+            return stroke(modified_key(alt.to_u64(),3))
+        }
+        let seq = ""
+        while seq.len() < 64 && key_ready(e,40) {
+            let k = key(mut e)?
+            if k < 32 || k >= 127 { break }
+            std.text.push_char(mut seq,std.text.Char(k.to_u32()))
+            if k >= 64 { break }
+        }
+        let result = sequence(seq)
+        if result.code == "begin-paste" { e.pasting = true }
+        return result
+    }
+    if b < 32 || b == 127 { return stroke(plain_key(b)) }
+    let chars = std.bytes.Bytes.new()
+    chars.push_byte(b)
+    let n: u64 = if b >= 240 { 4 } else if b >= 224 { 3 } else if b >= 192 { 2 } else { 1 }
+    while chars.len() < n && key_ready(e,40) {
+        let next = key(mut e)?
+        if (next & 192) != 128 { if e.at > 0 { e.at -= 1 }; break }
+        chars.push_byte(next)
+    }
+    Stroke { code: "text", text: visible(std.text.from_utf8_lossy(chars.view_of())) }
+}
+test "enhanced keys and xterm sequences agree" {
+    for seq in ["13;5u","27;5;13~"] { assert sequence(seq).code == "newline" }
+    for seq in ["13;3u","27;3;13~"] { assert sequence(seq).code == "alt-enter" }
+    assert sequence("121;5u").code == "allow" && sequence("110;5u").code == "ctrl-n"
+    assert sequence("127;3u").code == "erase-word" && sequence("3;5~").code == "delete-word"
+}

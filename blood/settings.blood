@@ -1,0 +1,136 @@
+namespace habibi_blood
+
+service SettingsStore {
+    fn select(opt: Options, mut prefs: Preferences) -> ModelTarget fails { ProviderError };
+    fn remember(target: ModelTarget, change: str, prefs: Preferences) fails { ProviderError };
+    fn approved_default() -> bool;
+}
+@derive(Copy, std.Json)
+struct Preferences {
+    yolo: bool = false
+    status_activity: bool = true
+    status_model: bool = true
+    status_ram: bool = true
+    status_context: bool = true
+    status_hints: bool = true
+    mcp_enabled: bool = true
+    codemode_enabled: bool = true
+}
+fn preferences(obj: std.json.Cursor) -> Preferences fails { std.json.Bad } {
+    Preferences {
+        yolo: obj.bool_or("yolo",false)?,
+        status_activity: obj.bool_or("status_activity",true)?,
+        status_model: obj.bool_or("status_model",true)?,
+        status_ram: obj.bool_or("status_ram",true)?,
+        status_context: obj.bool_or("status_context",true)?,
+        status_hints: obj.bool_or("status_hints",true)?,
+        mcp_enabled: obj.bool_or("mcp_enabled",true)?,
+        codemode_enabled: obj.bool_or("codemode_enabled",true)?,
+    }
+}
+fn preference(mut prefs: Preferences, args: Vec<str>) -> bool {
+    if args.len() != 3 || args[0] != "/settings" || (args[2] != "on" && args[2] != "off") { return false }
+    let on = args[2] == "on"
+    if args[1] == "mcp" { prefs.mcp_enabled = on }
+    else if args[1] == "codemode" { prefs.codemode_enabled = on }
+    else if args[1] == "status-activity" { prefs.status_activity = on }
+    else if args[1] == "status-model" { prefs.status_model = on }
+    else if args[1] == "status-ram" { prefs.status_ram = on }
+    else if args[1] == "status-context" { prefs.status_context = on }
+    else if args[1] == "status-hints" { prefs.status_hints = on }
+    else { return false }
+    true
+}
+@derive(std.Json)
+struct Defaults {
+    provider: str = "ollama"
+    codex: str = ""
+    claude: str = ""
+    ollama: str = ""
+    url: str = "http://127.0.0.1:11434"
+    preferences: Preferences = Preferences {}
+}
+fn read_defaults(dir: str) -> Defaults needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let path = "$dir/settings.json"
+    if !std.sys.Fs.exists(path)? { return Defaults {} }
+    let text = std.sys.Fs.read_regular_bounded_nofollow(path,65536)?.to_str()?
+    let obj = std.json.Cursor.new(text)
+    Defaults {
+        provider: obj.str_or("provider","ollama")?, url: obj.str_or("url",Backend {}.url)?,
+        codex: obj.str_or("codex","")?, claude: obj.str_or("claude","")?, ollama: obj.str_or("ollama","")?,
+        preferences: if obj.opt_field("preferences")? is .Some(p) { preferences(p)? } else { Preferences {} },
+    }
+}
+layer LocalSettings: SettingsStore needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Random } {
+    fn select(opt: Options, mut prefs: Preferences) -> ModelTarget fails { ProviderError } {
+        try {
+            let saved = if opt.listing && opt.provider != "ollama" { Defaults {} } else { read_defaults("${config_home()?}-blood")? }
+            prefs = saved.preferences
+            let provider = if !opt.provider.is_empty() { opt.provider.clone() }
+                else if !opt.url.is_empty() || opt.path.ends_with(".bloodlog") { "ollama" } else { saved.provider.clone() }
+            if provider != "ollama" && provider != "codex" && provider != "claude" && !(opt.listing && provider == "all") { fail InvalidArguments {} }
+            if provider != "ollama" && (!opt.url.is_empty() || opt.path.ends_with(".bloodlog")) { fail InvalidArguments {} }
+            let url = if !opt.url.is_empty() { opt.url.clone() } else if provider == "ollama" { std.sys.Env.var("OLLAMA_HOST") ?? saved.url.clone() } else { Backend {}.url }
+            let backend = Backend { provider: provider.clone(), url: ollama_url(url)? }
+            let model = if !opt.model.is_empty() { opt.model.clone() } else if provider == "codex" { saved.codex.clone() }
+                else if provider == "claude" { saved.claude.clone() } else { saved.ollama.clone() }
+            if model.is_empty() && provider != "codex" { model = bundled(provider)[0].clone() }
+            ModelTarget { backend, model }
+        } catch { _ => { fail ProviderError { message: "Invalid provider, URL or saved model settings" } } }
+    }
+    fn approved_default() -> bool {
+        try {
+            let dir = "${config_home()?}-blood"
+            let file = std.sys.Fs.lstat("$dir/settings.json")?
+            let folder = std.sys.Fs.lstat(dir)?
+            file.kind == .File && folder.kind == .Dir && (file.mode & 63) == 0 && (folder.mode & 18) == 0 && read_defaults(dir)?.preferences.yolo
+        } catch { InvalidArguments { .. } | std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => false }
+    }
+    fn remember(target: ModelTarget, change: str, prefs: Preferences) fails { ProviderError } {
+        try {
+            let dir = "${config_home()?}-blood"
+            private_folder(dir)?
+            let saved = read_defaults(dir)?
+            if change == "/settings" { saved.preferences = prefs }
+            else if !change.starts_with("/model ") && !preference(mut saved.preferences,change.split(" ")) { return }
+            saved.provider = target.backend.provider.clone()
+            if saved.provider == "codex" { saved.codex = target.model.clone() }
+            else if saved.provider == "claude" { saved.claude = target.model.clone() }
+            else { saved.ollama = target.model.clone(); saved.url = target.backend.url.clone() }
+            save_private(dir,"settings.json",std.json.encode(saved))?
+        } catch { _ => { fail ProviderError { message: "Cannot save model defaults" } } }
+    }
+}
+fn restrict_tools(mut session: Session, opt: Options) {
+    if !opt.mcp { session.prefs.mcp_enabled = false }
+    if !opt.code { session.prefs.codemode_enabled = false }
+}
+fn settings_text(session: Session) -> str {
+    let p = session.prefs
+    let limits = session.limits
+    "Model: ${visible(session.target.model)} · Context: ${context_size(session.history)}/${limits.bytes} bytes · Auto-compact: ${limits.percent}% · Turns: ${limits.turns} · Sticky skills: ${session.skills.sticky} · Code mode: ${p.codemode_enabled} · MCP: ${p.mcp_enabled}\nSkill directories: ${std.json.encode(session.skills.dirs)}\nStatus: activity ${p.status_activity} · model ${p.status_model} · RAM ${p.status_ram} · context ${p.status_context} · hints ${p.status_hints}\n/settings turns N | context BYTES | compact PERCENT | sticky on|off | skill-dirs JSON | codemode on|off | mcp on|off | status-{activity,model,ram,context,hints} on|off\n"
+}
+fn adjust(mut session: Session, command: str) -> bool needs { SkillFiles } {
+    let prefix = "/settings skill-dirs "
+    if command.starts_with(prefix) {
+        let dirs = try { std.json.decode<Vec<str>>(command[prefix.len()..command.len()])? } catch { std.json.Bad { .. } => { return false } }
+        if dirs.len() > 64 { return false }
+        for dir in dirs { if dir.trim().is_empty() || dir.contains("\x00") { return false } }
+        session.skills.dirs = dirs
+        SkillFiles.scan(mut session.skills)
+        return true
+    }
+    let args = command.split(" ")
+    if args.len() != 3 { return false }
+    if preference(mut session.prefs,args) { return true }
+    if args[1] == "sticky" && (args[2] == "on" || args[2] == "off") {
+        session.skills.sticky = args[2] == "on"
+        return true
+    }
+    let n = try { std.num.parse_u64(args[2])? } catch { std.Malformed { .. } | std.Overflow { .. } => { return false } }
+    if args[1] == "turns" { session.limits.turns = n }
+    else if args[1] == "context" && n > 0 && n <= 1000000000 { session.limits.bytes = n }
+    else if args[1] == "compact" && n <= 100 { session.limits.percent = n }
+    else { return false }
+    true
+}

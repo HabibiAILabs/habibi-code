@@ -1,0 +1,99 @@
+namespace habibi_blood
+
+// The VM may propose child calls. It has no workspace, network or permission
+// capability. Only the agent can resolve a proposal and send a result back.
+extern service QuickJs {
+    fn open(bootstrap: std.ffi.CStr) -> u64 = "hb_js_open";
+    fn step(handle: u64, input: [u8], mut output: [u8]) -> i32 = "hb_js_step";
+    fn close(handle: u64) = "hb_js_close";
+}
+linear struct Script { handle: u64 }
+enum ScriptAction { Propose { calls: Vec<Function> }, Done { output: str, failed: bool } }
+service CodeMode {
+    fn open() -> Script;
+    fn advance(script: Script, input: str) -> ScriptAction;
+    fn close(move script: Script);
+}
+layer EmbeddedJs: CodeMode needs { QuickJs } {
+    fn open() -> Script {
+        provide { std.mem.Arena } {
+            let handle = try { QuickJs.open(std.ffi.CStr.from_str(js_host())?) } catch { std.Malformed { .. } => 0u64 }
+            Script { handle }
+        }
+    }
+    fn advance(script: Script, input: str) -> ScriptAction {
+        let invalid = ScriptAction.Done { output: "Invalid script or JavaScript resource limit reached.", failed: true }
+        if script.handle == 0 { return invalid }
+        let data = std.bytes.Bytes.zeroed(524288)
+        let n = QuickJs.step(script.handle,input,mut data.slice_mut(0,524288))
+        if n <= 0 { return invalid }
+        try {
+            let msg = std.json.Cursor.new(data.view_of()[0..n.to_u64()])
+            if msg.opt_field("calls")? is .Some(items) {
+                let calls = items.decode<Vec<Function>>()?
+                if calls.is_empty() || calls.len() > 8 { return invalid }
+                for call in calls { if !call.arguments.is_object() { return invalid } }
+                return .Propose { calls }
+            }
+            let output = msg.field("output")?.as_str()?
+            if output.len() > 65536 { return invalid }
+            .Done { output, failed: msg.field("failed")?.as_bool()? }
+        } catch { std.json.Bad { .. } => invalid }
+    }
+    fn close(move script: Script) {
+        match move script { Script { handle } => { if handle != 0 { QuickJs.close(handle) } } }
+    }
+}
+fn js_host() -> str {
+    r#"(() => {
+      const stringify = JSON.stringify, parse = JSON.parse;
+      const show = x => typeof x === 'string' ? x : stringify(x) ?? String(x);
+      let output = '', count = 0, finished = false, failed = false, current;
+      const pending = [];
+      function text(...items) {
+        output += (output ? '\n' : '') + items.map(show).join(' ');
+        if (output.length > 65536) throw Error('Output limit exceeded');
+      }
+      const console = {log:text,info:text,warn:text,error:text};
+      function start({code, catalog}) {
+        const tools = Object.create(null);
+        for (const spec of catalog) {
+          const name = spec.name;
+          tools[name] = (args = {}) => new Promise((resolve, reject) => {
+            if (++count > 64 || finished) return reject(Error('Tool limit exceeded'));
+            pending.push({call:{name,arguments:args},resolve,reject});
+          });
+        }
+        const describeTool = name => catalog.find(t => t.name === name);
+        const searchTools = query => {
+          const terms = String(query).toLowerCase().split(/\s+/);
+          return catalog.filter(t => terms.every(q => (t.name+' '+t.description).toLowerCase().includes(q))).slice(0,20);
+        };
+        const AsyncFunction = (async () => {}).constructor;
+        new AsyncFunction('tools','text','console','searchTools','describeTool',code)(
+          tools,text,console,searchTools,describeTool
+        ).then(v => { if (v !== undefined) text(v); finished = true; })
+         .catch(e => { failed = finished = true; text(String(e)); });
+      }
+      return raw => {
+        if (raw === undefined) {
+          if (finished) return stringify({output,failed});
+          current = pending.splice(0,8);
+          if (!current.length) throw Error('Unresolved promise');
+          return stringify({calls:current.map(item => item.call)});
+        }
+        const msg = parse(raw);
+        if (!current) start(msg);
+        else for (let i = 0; i < current.length; i++) {
+          if (msg[i].failed) current[i].reject(Error(msg[i].output));
+          else current[i].resolve(msg[i].output);
+        }
+      };
+    })()"#
+}
+fn code_definition() -> ToolSpec fails { ProviderError } {
+    let schema = try {
+        std.json.decode<std.json.Value>(r#"{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}"#)?
+    } catch { std.json.Bad { .. } => { fail ProviderError { message: "Invalid script schema" } } }
+    ToolSpec { name: "codemode", description: "Run an async JavaScript body. Use await tools.read({path}), text(value), console.log, searchTools(query), describeTool(name). Promise.all batches up to 8 independent shell commands concurrently. Await dependent operations. Each child requires separate approval. No imports, timers or host APIs. 64 calls, 64 KiB output.", parameters: schema }
+}

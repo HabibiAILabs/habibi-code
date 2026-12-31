@@ -1,0 +1,68 @@
+namespace habibi_blood
+
+pub struct ToolResult { output: str, failed: bool, images: Vec<Attachment> = [] }
+pub struct ToolAccess { mcp: bool, executable: str, skills: Vec<Skill> }
+pub service ToolHost {
+    fn catalog(access: ToolAccess, mut stream: RunStream) -> Vec<ToolSpec> fails { ProviderError };
+    fn execute(calls: Vec<SavedCall>, access: ToolAccess, mut stream: RunStream) -> Vec<ToolResult> fails { ProviderError };
+}
+@derive(std.Json)
+struct Definition { function: ToolSpec }
+layer WorkspaceTools: ToolHost needs { Shell, Secrets, Mcp, SkillFiles, WorkspaceFiles } {
+    fn catalog(access: ToolAccess, mut stream: RunStream) -> Vec<ToolSpec> fails { ProviderError } {
+        let defs = try { std.json.decode<Vec<Definition>>(tools())? } catch {
+            std.json.Bad { .. } => { fail ProviderError { message: "Invalid tool definition" } }
+        }
+        let specs = [entry.function.clone() for entry in defs]
+        if !access.skills.is_empty() {
+            specs.push(tool_schema(r#"{"name":"load_skill","description":"Read one listed workspace skill by name after approval.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}"#)?)
+        }
+        if access.mcp {
+            if !access.executable.is_empty() {
+                specs.push(tool_schema(r#"{"name":"mcp_list","description":"Discover connected MCP tools and their schemas","parameters":{"type":"object","properties":{}}}"#)?)
+                specs.push(tool_schema(r#"{"name":"mcp_call","description":"Invoke a listed MCP tool. Pass arguments as a JSON string of an object.","parameters":{"type":"object","properties":{"tool":{"type":"string"},"json":{"type":"string"}},"required":["tool","json"]}}"#)?)
+            }
+            for spec in Mcp.discover(mut stream)? { specs.push(spec.clone()) }
+        }
+        for spec in Secrets.definitions()? { specs.push(spec.clone()) }
+        specs
+    }
+    fn execute(calls: Vec<SavedCall>, access: ToolAccess, mut stream: RunStream) -> Vec<ToolResult> fails { ProviderError } {
+        let out: Vec<ToolResult> = []
+        let i: u64 = 0
+        while i < calls.len() {
+            if stream.cancelled() { fail ProviderError { message: "Cancelled" } }
+            if calls[i].name == "bash" {
+                let group: Vec<ShellRequest> = []
+                while i < calls.len() && calls[i].name == "bash" && group.len() < 8 {
+                    let f = Function { name: "bash", arguments: calls[i].arguments.clone() }
+                    group.push(ShellRequest { command: arg_text(f,"command") ?? "" })
+                    i += 1
+                }
+                try {
+                    for result in Shell.run(group,mut stream)? { out.push(bash_result(result)) }
+                } catch {
+                    ProviderError { message } => {
+                        for request in group { out.push(ToolResult { output: message.clone(), failed: true }) }
+                    }
+                }
+                continue
+            }
+            let f = Function { name: calls[i].name.clone(), arguments: calls[i].arguments.clone() }
+            let result = if f.name == "load_skill" { SkillFiles.load(access.skills,f) }
+                else if is_secret_tool(f.name) { Secrets.invoke(f,mut stream) }
+                else if access.mcp && (f.name.starts_with("mcp__") || (!access.executable.is_empty() && (f.name == "mcp_list" || f.name == "mcp_call"))) {
+                    Mcp.invoke(access.executable,f,mut stream)
+                } else if f.name == "read" || f.name == "edit" || f.name == "write" { WorkspaceFiles.execute(f) }
+                else { ToolResult { output: "Unknown or disabled tool.", failed: true } }
+            out.push(result)
+            i += 1
+        }
+        out
+    }
+}
+fn tool_schema(json: str) -> ToolSpec fails { ProviderError } {
+    try { std.json.decode<ToolSpec>(json)? } catch {
+        std.json.Bad { .. } => { fail ProviderError { message: "Invalid tool schema" } }
+    }
+}
